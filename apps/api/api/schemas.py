@@ -1,0 +1,44 @@
+# api/schemas.py
+from pydantic import BaseModel, Field
+from datetime import datetime
+
+class GenerateRequest(BaseModel):
+    project_id: str = Field(..., description="Must be created via POST /projects first.")
+    user_request: str = Field(..., description="The user's product idea or prompt")
+    attached_files: list[str] = Field(default_factory=list, description="Optional list of attached filenames")
+    mode: str = "plan"
+    turn_id: str | None = Field(default=None, description="Client turn ID for idempotency and history reconciliation")
+    preferred_theme: str | None = Field(default=None, description="Preferred theme mode: 'light', 'dark', or 'auto'")
+    include_theme_toggle: bool | None = Field(default=None, description="Whether to explicitly generate an interactive in-app theme toggle button")
+
+class GraphEvent(BaseModel):
+    node: str
+    status: str | None = None
+    message: str
+
+class ProjectCreateResponse(BaseModel):
+    project_id: str
+    title: str
+    message: str
+
+class ProjectUpdateRequest(BaseModel):
+    title: str = Field(..., description="The new title for the project")
+
+class ProjectMetadata(BaseModel):
+    id: str
+    title: str
+    created_at: datetime
+
+class ProjectResponse(BaseModel):
+    project_id: str
+    message: str
+
+class FileUploadResponse(BaseModel):
+    path: str
+    message: str
+
+class CollectionCreateRequest(BaseModel):
+    name: str
+
+class CollectionFileAddRequest(BaseModel):
+    filenames: list[str]

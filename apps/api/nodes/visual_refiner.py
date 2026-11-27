@@ -1,0 +1,313 @@
+# nodes/visual_refiner.py
+"""
+Visual Refiner Node for ForgeUI.
+
+Dedicated aesthetic repair specialist:
+When visual_critic detects visual, layout, contrast, responsive, or styling defects,
+this node refines the target components using the reasoning model.
+Unlike syntax_fixer (which only patches compile/import syntax errors), visual_refiner
+operates with full design system context to elevate aesthetic polish, fix alignment,
+and resolve mobile/theme issues without breaking application logic.
+"""
+
+import json
+import os
+import re
+from langchain_core.messages import HumanMessage
+from models import reasoning_model
+from schemas import ForgeState, MultiFileArtifact
+from services.ast_validator import (
+    extract_data_contract_context,
+    validate_and_autofix_vfs,
+    validate_ts_syntax,
+)
+from services.content_inventory import format_inventory
+from services.version_history import get_version
+
+refiner_model = reasoning_model.with_structured_output(MultiFileArtifact)
+
+VISUAL_REFINER_PROMPT = """You are a Senior Design Systems Architect and Lead Frontend Engineer for ForgeUI.
+The Visual Critic and Browser QA Agent evaluated the rendered UI prototype and identified specific visual, styling, or responsive flaws.
+
+YOUR MISSION:
+Refine and elevate the styling, layout, theme tokens, and component structure in the target file(s) to completely resolve the issues below, while maintaining 100% of the existing project's identity (`app_name`, branding), functional state, hooks, mock data, and business logic.
+
+PROJECT BLUEPRINT (Product Identity, Domain & Core Features):
+{blueprint}
+
+USER'S REQUEST:
+{user_request}
+
+CRITIC REPAIR INSTRUCTIONS:
+{repair_instructions}
+
+SPECIFIC ISSUES DETECTED:
+{issues_list}
+
+ACTIVE THEME & PALETTE:
+{palette_theme}
+
+CORE DESIGN & REFINEMENT DIRECTIVES:
+1. PRESERVE PRODUCT IDENTITY, LOGIC & FEATURES:
+   - Retain the project's established `app_name`, domain metrics, state, hooks, handlers, tabs, forms, and mock data defined in the Project Blueprint and current target files.
+   - Never replace the product's `app_name` or domain content with the literal text/topic of a reference screenshot unless the user explicitly requested cloning that product.
+   - Never delete, simplify, or replace working components with empty placeholders or mock comments.
+2. VISUAL POLISH & ELEVATION:
+   - Ensure cohesive card surfaces, borders, and typography hierarchy.
+   - Use Tailwind's `dark:` classes or semantic tokens for theme harmony.
+   - Fix any text wrapping in navigation (use `whitespace-nowrap truncate`).
+   - Ensure header elements, inputs, and action buttons have distinct spacing (`gap-3 sm:gap-4`) and never collide.
+3. RESPONSIVE DESIGN (375px Mobile & 1280px Desktop):
+   - Replace fixed column layouts with responsive stacks: `grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3` or `flex flex-col md:flex-row`.
+   - Prevent horizontal scrolling: ensure no element exceeds viewport width (use `max-w-full`, `overflow-x-hidden`).
+   - If mobile navigation or drawer is mentioned, ensure the toggle button opens a clean slide-over drawer with backdrop overlay.
+4. ZERO SYNTAX CORRUPTION:
+   - Return COMPLETE, working TypeScript/TSX code for the modified files.
+   - Ensure all JSX tags, parentheses, and template literal backticks match cleanly.
+
+CURRENT TARGET FILES:
+{target_files_context}
+
+Return a MultiFileArtifact with the updated, complete code for the refined files.
+"""
+
+
+def _identify_refinement_targets(
+    repair_instructions: str,
+    issues: list[str],
+    generated_files: dict[str, str],
+    affected_files: list[str] | None = None,
+    is_redesign: bool = False,
+    reference_visual_language: str | None = None,
+) -> list[str]:
+    """
+    Identifies which files should be modified to resolve the visual critique.
+    """
+    if not generated_files:
+        return []
+
+    combined_text = f"{repair_instructions}\n" + "\n".join(issues)
+    targets: list[str] = []
+
+    # 1. Direct file path citations (e.g. "FILE: src/components/Sidebar.tsx" or "in src/App.tsx")
+    for fpath in generated_files:
+        if fpath in combined_text:
+            targets.append(fpath)
+
+    # 2. Match component names in text (e.g. "Sidebar", "Header", "Navbar", "Overview")
+    for fpath in generated_files:
+        if fpath in targets or not fpath.endswith((".tsx", ".jsx")):
+            continue
+        basename = fpath.rsplit("/", 1)[-1].replace(".tsx", "").replace(".jsx", "")
+        if re.search(rf"\b{re.escape(basename)}\b", combined_text, re.IGNORECASE):
+            targets.append(fpath)
+
+    # 3. During reference redesigns or theme mismatches, include .tsx files still holding discordant surface classes
+    combined_lower = combined_text.lower()
+    theme_or_redesign = is_redesign or any(
+        kw in combined_lower for kw in ["theme", "light", "dark", "pastel", "surface", "palette", "reference", "visual language"]
+    )
+    if theme_or_redesign:
+        ref_lower = (reference_visual_language or combined_text).lower()
+        wants_light = any(k in ref_lower for k in ["light", "white", "pastel", "lilac", "lavender", "cream", "#f", "#e"])
+        wants_dark = any(k in ref_lower for k in ["dark", "obsidian", "midnight", "charcoal", "#0", "#1"]) and not wants_light
+        for fpath, code in generated_files.items():
+            if not fpath.endswith((".tsx", ".jsx")) or fpath in targets or not isinstance(code, str):
+                continue
+            if wants_light and any(dc in code for dc in ["bg-slate-950", "bg-zinc-950", "bg-slate-900", "bg-[#0"]):
+                targets.append(fpath)
+            elif wants_dark and any(lc in code for lc in ["bg-white", "bg-slate-50", "bg-[#f", "bg-[#F"]):
+                targets.append(fpath)
+
+    # 4. Use affected_files if still empty
+    if not targets and affected_files:
+        for fpath in affected_files:
+            if fpath in generated_files and fpath.endswith((".tsx", ".jsx")):
+                targets.append(fpath)
+
+    # 5. If mobile, theme, or global layout issue, ensure App.tsx and shell components are included
+    if not targets or any(kw in combined_lower for kw in ["theme", "mobile", "layout", "drawer", "overflow", "sidebar", "navbar", "header"]):
+        if "src/App.tsx" in generated_files and "src/App.tsx" not in targets:
+            targets.append("src/App.tsx")
+        for fpath in generated_files:
+            if any(k in fpath.lower() for k in ["header", "sidebar", "navbar", "overview"]):
+                if fpath not in targets and len(targets) < 6:
+                    targets.append(fpath)
+
+    # 6. Default fallback to App.tsx or first file
+    if not targets:
+        targets = ["src/App.tsx"] if "src/App.tsx" in generated_files else [next(iter(generated_files))]
+
+    return targets[:6]
+
+
+def visual_refiner_node(state: ForgeState) -> dict:
+    """
+    Refines visual styling, layout, theme, and responsiveness of target files
+    based on the Visual Critic's evaluation.
+    """
+    generated_files = dict(state.get("generated_files") or {})
+    if not generated_files:
+        print("[visual_refiner] No files available to refine. Skipping.")
+        return {"status": "code_generated"}
+
+    critique = state.get("critique") or {}
+    issues = critique.get("issues", []) if isinstance(critique, dict) else []
+    repair_instructions = critique.get("repair_instructions", "") if isinstance(critique, dict) else ""
+    blueprint = state.get("blueprint") or {}
+    bp_str = json.dumps(blueprint, indent=2) if blueprint else "No blueprint provided"
+    user_request = state.get("user_request", "") or state.get("sanitized_request", "")
+    palette_theme = blueprint.get("palette_theme") or "Modern Responsive Theme"
+
+    is_redesign = state.get("image_intent") == "design_reference"
+    reference_visual_language = state.get("reference_visual_language")
+
+    target_paths = _identify_refinement_targets(
+        repair_instructions=repair_instructions,
+        issues=issues,
+        generated_files=generated_files,
+        affected_files=state.get("affected_files"),
+        is_redesign=is_redesign,
+        reference_visual_language=reference_visual_language,
+    )
+
+    print(f"[visual_refiner] Refining visual styling in target file(s): {target_paths}...")
+
+    # Build context for target files
+    target_contexts = []
+    for fpath in target_paths:
+        code = generated_files.get(fpath, "")
+        target_contexts.append(f"// File: {fpath}\n```tsx\n{code}\n```")
+    target_files_str = "\n\n".join(target_contexts)
+
+    issues_str = "\n".join(f"- {issue}" for issue in issues) if issues else "General aesthetic refinement requested."
+
+    prompt = (
+        VISUAL_REFINER_PROMPT
+        .replace("{blueprint}", bp_str)
+        .replace("{user_request}", user_request)
+        .replace("{repair_instructions}", repair_instructions or "Elevate visual design and resolve layout defects.")
+        .replace("{issues_list}", issues_str)
+        .replace("{palette_theme}", palette_theme)
+        .replace("{target_files_context}", target_files_str)
+    )
+
+    data_contract = extract_data_contract_context({
+        fp: fc for fp, fc in generated_files.items() if fp not in target_paths
+    })
+    if data_contract:
+        prompt += (
+            f"\n\nREAD-ONLY DATA & TYPE DEFINITIONS (USE EXACT PROPERTY NAMES FROM THESE INTERFACES — DO NOT MODIFY OR RETURN):\n"
+            f"```ts\n{data_contract}\n```\n"
+        )
+
+    inventory_text = format_inventory(state.get("content_inventory"))
+    if inventory_text:
+        prompt += (
+            f"\n\nMANDATORY CONTENT INVENTORY (MUST ALL BE PRESENT IN THE OUTPUT):\n"
+            f"Every item listed below is part of this product and must remain present in the rendered UI (restyled as needed, never deleted or replaced with reference topics):\n"
+            f"{inventory_text}\n"
+        )
+
+    # Provide original source from the previous version in history if any content was lost
+    version_history = state.get("version_history") or []
+    restore_version = state.get("restore_version")
+    prev_entry = (
+        get_version(version_history, restore_version)
+        if restore_version
+        else (version_history[-1] if version_history else None)
+    )
+    if prev_entry and prev_entry.get("generated_files"):
+        prev_files = prev_entry["generated_files"]
+        prev_snippets = [
+            f"// Previous version (v{prev_entry['version']}) {fp}:\n```tsx\n{prev_files[fp][:10000]}\n```"
+            for fp in target_paths
+            if fp in prev_files and prev_files[fp] != generated_files.get(fp)
+        ]
+        if prev_snippets:
+            prompt += (
+                f"\n\nPREVIOUS VERSION SOURCE CODE (USE THIS TO RESTORE ANY MISSING CHARTS, KPI CARDS, TABLES, OR SECTIONS):\n"
+                + "\n\n".join(prev_snippets)
+                + "\n"
+            )
+
+    attached_images = state.get("attached_images") or []
+    reference_visual_language = state.get("reference_visual_language")
+    try:
+        if attached_images:
+            ref_lang = f"\nExtracted Reference Visual Language:\n{reference_visual_language}\n" if reference_visual_language else ""
+            prompt += (
+                f"\n\nUSER REFERENCE SCREENSHOTS (VISUAL LANGUAGE ONLY — DO NOT COPY REFERENCE CONTENT):\n"
+                f"The user attached {len(attached_images)} reference screenshot(s). "
+                f"Adopt ONLY their visual styling (color palette, light/dark surface tones, border radii, shadows, typography, spacing, and layout grammar) into {blueprint.get('app_name', 'the existing application')}.\n"
+                f"{ref_lang}"
+                f"Keep 100% of {blueprint.get('app_name', 'the application')}'s own KPI cards, charts, tables, and domain content. Never copy the reference screenshot's own text, topics, calendars, schedules, or widgets.\n"
+            )
+            content_parts = [{"type": "text", "text": prompt}]
+            for img in attached_images:
+                content_parts.append({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{img.get('mime_type', 'image/png')};base64,{img['b64']}"
+                    }
+                })
+            messages = [HumanMessage(content=content_parts)]
+            print(f"[visual_refiner] Invoking multimodal refiner with {len(attached_images)} reference image(s)...")
+        else:
+            messages = [{"role": "user", "content": prompt}]
+
+        artifact: MultiFileArtifact = refiner_model.invoke(messages)
+        incoming_files = artifact.files_dict if hasattr(artifact, "files_dict") else {}
+        if not incoming_files and isinstance(getattr(artifact, "files", None), dict):
+            incoming_files = artifact.files
+        elif not incoming_files and isinstance(getattr(artifact, "files", None), list):
+            incoming_files = {
+                f.path: f.content for f in artifact.files if hasattr(f, "path")
+            }
+
+        if not incoming_files:
+            print("[visual_refiner] No files returned from refinement model. Keeping existing files.")
+            return {
+                "generated_files": generated_files,
+                "react_code": generated_files.get("src/App.tsx") or state.get("react_code") or "",
+                "status": "code_generated",
+            }
+
+        # Validate incoming files with TypeScript AST syntax validator
+        syntax_errors = validate_ts_syntax(incoming_files)
+        updated_files = dict(generated_files)
+
+        for fpath, fcode in incoming_files.items():
+            if fpath in syntax_errors:
+                print(f"[visual_refiner] Refined file '{fpath}' produced syntax error: {syntax_errors[fpath]}. Discarding bad file.")
+                continue
+
+            # Anti-truncation guard: if refined file dropped > 35% of code length, discard
+            orig_code = generated_files.get(fpath, "")
+            if orig_code and len(fcode) < len(orig_code) * 0.65:
+                print(f"[visual_refiner] Refined file '{fpath}' lost significant code ({len(fcode)} vs {len(orig_code)} chars). Preserving original to prevent degradation.")
+                continue
+
+            updated_files[fpath] = fcode
+            print(f"[visual_refiner] Successfully refined visual styling of '{fpath}' ({len(fcode)} chars).")
+
+        # Run full VFS pre-flight healing (dual export normalization, lucide icon verification, prop fallbacks)
+        updated_files, vfs_issues = validate_and_autofix_vfs(updated_files)
+        for v_iss in vfs_issues:
+            print(f"[visual_refiner] VFS Post-Refinement Heal: {v_iss}")
+
+        return {
+            "generated_files": updated_files,
+            "react_code": updated_files.get("src/App.tsx") or state.get("react_code") or "",
+            "render_error": None,
+            "status": "code_generated",
+        }
+
+    except Exception as refiner_err:
+        print(f"[visual_refiner] Visual refinement invocation failed: {refiner_err}. Preserving working files.")
+        return {
+            "generated_files": generated_files,
+            "react_code": generated_files.get("src/App.tsx") or state.get("react_code") or "",
+            "status": "code_generated",
+        }
+

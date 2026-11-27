@@ -1,0 +1,234 @@
+import { apiClient } from './apiClient';
+import { Project, ProjectHistory, ProjectFileDetail, ProjectCollection } from './types';
+
+
+
+export async function createProject(): Promise<Project> {
+  try {
+    const data = await apiClient<Project & { id?: string }>('/projects', { method: 'POST' });
+    return {
+      ...data,
+      project_id: data.project_id || data.id || '',
+      title: data.title || 'New Project',
+    };
+  } catch (error) {
+    console.error('[API Error] createProject failed:', error);
+    throw error;
+  }
+}
+
+export async function getProjects(): Promise<Project[]> {
+  try {
+    const data = await apiClient<Array<Project & { id?: string }>>('/projects');
+    return (data || []).map((p) => ({
+      ...p,
+      project_id: p.project_id || p.id || '',
+    }));
+  } catch (error) {
+    console.error('[API Error] getProjects failed:', error);
+    return [];
+  }
+}
+
+export async function deleteProject(projectId: string): Promise<boolean> {
+  try {
+    await apiClient(`/projects/${projectId}`, { method: 'DELETE' });
+    return true;
+  } catch (error) {
+    console.error(`[API Error] deleteProject failed for ${projectId}:`, error);
+    throw error;
+  }
+}
+
+export async function renameProject(projectId: string, title: string): Promise<Project> {
+  try {
+    const data = await apiClient<Project & { id?: string }>(`/projects/${projectId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    });
+    return {
+      ...data,
+      project_id: data.project_id || data.id || projectId,
+      title: data.title || title,
+    };
+  } catch (error) {
+    console.error(`[API Error] renameProject failed for ${projectId}:`, error);
+    throw error;
+  }
+}
+
+export async function getUploadUrl(projectId: string, filename: string) {
+  try {
+    return await apiClient<{ signed_url: string; file_path: string }>(
+      `/projects/${projectId}/upload-url?filename=${encodeURIComponent(filename)}`,
+      { method: 'POST' }
+    );
+  } catch (error) {
+    console.error(`[API Error] getUploadUrl failed for ${filename}:`, error);
+    throw error;
+  }
+}
+
+export async function getFileUrl(projectId: string, filename: string): Promise<string> {
+  try {
+    const res = await apiClient<{ url: string }>(
+      `/projects/${projectId}/files/${encodeURIComponent(filename)}/url`
+    );
+    return res.url || '';
+  } catch (error) {
+    console.error(`[API Error] getFileUrl failed for ${filename}:`, error);
+    return '';
+  }
+}
+
+export async function triggerIngestion(projectId: string, filename: string) {
+  try {
+    return await apiClient<{ message: string }>(
+      `/projects/${projectId}/ingest?filename=${filename}`,
+      { method: 'POST' }
+    );
+  } catch (error) {
+    console.error(`[API Error] triggerIngestion failed for ${filename}:`, error);
+    throw error;
+  }
+}
+
+export async function getProjectHistory(projectId: string): Promise<ProjectHistory> {
+  try {
+    return await apiClient<ProjectHistory>(`/projects/${projectId}/history`);
+  } catch (error) {
+    console.error(`[API Error] getProjectHistory failed for ${projectId}:`, error);
+    return {
+      project_id: projectId,
+      user_request: null,
+      status: 'idle',
+      events: [],
+      react_code: null,
+      screenshot_url: null,
+    };
+  }
+}
+
+export async function getGenerationStatus(projectId: string): Promise<{ project_id: string; is_running: boolean; status: string; events_count: number }> {
+  try {
+    return await apiClient<{ project_id: string; is_running: boolean; status: string; events_count: number }>(`/projects/${projectId}/status`);
+  } catch (error) {
+    return {
+      project_id: projectId,
+      is_running: false,
+      status: 'idle',
+      events_count: 0,
+    };
+  }
+}
+
+export async function stopGeneration(projectId: string): Promise<{ project_id: string; stopped: boolean }> {
+  try {
+    return await apiClient<{ project_id: string; stopped: boolean }>(`/projects/${projectId}/stop`, {
+      method: 'POST',
+    });
+  } catch (error) {
+    console.error(`[API Error] stopGeneration failed for ${projectId}:`, error);
+    return {
+      project_id: projectId,
+      stopped: false,
+    };
+  }
+}
+
+export async function transcribeAudio(audioBlob: Blob): Promise<string> {
+  try {
+    const formData = new FormData();
+    const ext = audioBlob.type.includes('mp4') ? 'mp4' : audioBlob.type.includes('wav') ? 'wav' : 'webm';
+    formData.append('file', audioBlob, `voice-input.${ext}`);
+
+    const res = await apiClient<{ text: string }>('/transcribe', {
+      method: 'POST',
+      body: formData,
+    });
+
+    return res?.text || '';
+  } catch (error) {
+    console.error('[API Error] transcribeAudio failed:', error);
+    throw error;
+  }
+}
+
+export async function getProjectFilesDetailed(projectId: string): Promise<{ files: string[]; file_details: ProjectFileDetail[] }> {
+  try {
+    return await apiClient<{ files: string[]; file_details: ProjectFileDetail[] }>(`/projects/${projectId}/files`);
+  } catch (error) {
+    console.error(`[API Error] getProjectFilesDetailed failed for ${projectId}:`, error);
+    return { files: [], file_details: [] };
+  }
+}
+
+export async function deleteProjectFile(projectId: string, filename: string): Promise<boolean> {
+  try {
+    await apiClient(`/projects/${projectId}/files/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+    return true;
+  } catch (error) {
+    console.error(`[API Error] deleteProjectFile failed for ${filename}:`, error);
+    return false;
+  }
+}
+
+export async function getProjectCollections(projectId: string): Promise<ProjectCollection[]> {
+  try {
+    const res = await apiClient<{ collections: ProjectCollection[] }>(`/projects/${projectId}/collections`);
+    return res.collections || [];
+  } catch (error) {
+    console.error(`[API Error] getProjectCollections failed for ${projectId}:`, error);
+    return [];
+  }
+}
+
+export async function createProjectCollection(projectId: string, name: string): Promise<ProjectCollection | null> {
+  try {
+    const res = await apiClient<{ collection: ProjectCollection }>(`/projects/${projectId}/collections`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+    return res.collection || null;
+  } catch (error) {
+    console.error(`[API Error] createProjectCollection failed:`, error);
+    return null;
+  }
+}
+
+export async function deleteProjectCollection(projectId: string, collectionId: string): Promise<boolean> {
+  try {
+    await apiClient(`/projects/${projectId}/collections/${collectionId}`, { method: 'DELETE' });
+    return true;
+  } catch (error) {
+    console.error(`[API Error] deleteProjectCollection failed:`, error);
+    return false;
+  }
+}
+
+export async function addFilesToCollection(projectId: string, collectionId: string, filenames: string[]): Promise<boolean> {
+  try {
+    await apiClient(`/projects/${projectId}/collections/${collectionId}/files`, {
+      method: 'POST',
+      body: JSON.stringify({ filenames }),
+      headers: { 'Content-Type': 'application/json' },
+    });
+    return true;
+  } catch (error) {
+    console.error(`[API Error] addFilesToCollection failed:`, error);
+    return false;
+  }
+}
+
+export async function removeFileFromCollection(projectId: string, collectionId: string, filename: string): Promise<boolean> {
+  try {
+    await apiClient(`/projects/${projectId}/collections/${collectionId}/files/${encodeURIComponent(filename)}`, {
+      method: 'DELETE',
+    });
+    return true;
+  } catch (error) {
+    console.error(`[API Error] removeFileFromCollection failed:`, error);
+    return false;
+  }
+}

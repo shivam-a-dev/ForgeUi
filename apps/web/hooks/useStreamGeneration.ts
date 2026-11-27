@@ -1,0 +1,435 @@
+// hooks/useStreamGeneration.ts
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { GraphUpdateEvent, ChatTurn, RouteOption } from '../lib/types';
+import { getProjectHistory, getGenerationStatus } from '../lib/api';
+import { useGenerationStore } from '../store/generationStore';
+import { streamService } from '../services/streamService';
+
+export function useStreamGeneration(projectId?: string, initialMessages?: any[]) {
+  const queryClient = useQueryClient();
+  const [localProjectFiles, setLocalProjectFiles] = useState<string[]>([]);
+  const [localSuggestions, setLocalSuggestions] = useState<string[]>([]);
+
+  // Reset local state on project switch
+  useEffect(() => {
+    setLocalProjectFiles([]);
+    setLocalSuggestions([]);
+  }, [projectId]);
+
+  // Subscribe to the global Zustand generation store for live/in-flight streaming
+  const runState = useGenerationStore(
+    useCallback((state) => (projectId ? state.runs[projectId] : undefined), [projectId])
+  );
+
+  // Scalable React Query cache for project history (Stale-While-Revalidate)
+  const {
+    data: projectHistory,
+    isLoading: isHistoryLoading,
+  } = useQuery({
+    queryKey: ['project-history', projectId],
+    queryFn: () => getProjectHistory(projectId!),
+    enabled: Boolean(projectId),
+    staleTime: 5 * 60 * 1000, // 5 minutes fresh: instant navigation without refetching
+    gcTime: 30 * 60 * 1000, // Retain in memory for 30 minutes
+  });
+
+  // Only show loading spinner on initial cold load, never when switching back to cached projects
+  const isLoadingHistory = isHistoryLoading && !projectHistory;
+
+  // Reconnect to in-progress stream if generation was running in background
+  useEffect(() => {
+    if (!projectId || !projectHistory) return;
+
+    const checkAndAttach = async () => {
+      try {
+        const statusRes = await getGenerationStatus(projectId);
+        if (statusRes.is_running && !streamService.isStreaming(projectId)) {
+          console.log(`[useStreamGeneration] Reconnecting to in-progress stream for ${projectId}`);
+          streamService.attachToStream(projectId);
+        } else if (!statusRes.is_running) {
+          // Backend is not actively running — ensure store is not stuck in generating state
+          const currentRun = useGenerationStore.getState().runs[projectId];
+          if (currentRun?.isGenerating) {
+            useGenerationStore.getState().stopRun(projectId);
+          }
+        }
+      } catch (err) {
+        console.warn(`[useStreamGeneration] Generation status check failed for ${projectId}:`, err);
+      }
+    };
+
+    checkAndAttach();
+  }, [projectId, projectHistory]);
+
+  // Active generation state
+  const isGenerating = Boolean(runState?.isGenerating);
+
+  // Parse historical chat turns
+  const historyTurns = useMemo(() => {
+    if (!projectHistory) return [];
+
+    const sanitizeTurn = (turn: ChatTurn): ChatTurn => {
+      const msg = turn.assistantMessage || '';
+      const isFailed =
+        turn.status === 'error' ||
+        Boolean(turn.error) ||
+        msg.toLowerCase().startsWith('generation failed') ||
+        msg.toLowerCase().includes('consuming input failed') ||
+        msg.toLowerCase().includes('server closed the connection') ||
+        (!isGenerating && turn.status === 'working' && !turn.clarification);
+
+      if (isFailed) {
+        return {
+          ...turn,
+          status: 'error',
+          assistantMessage: undefined,
+          suggestions: [],
+          error: turn.error || (msg.length > 0 ? msg : 'Generation interrupted.'),
+        };
+      }
+      return turn;
+    };
+
+    if (projectHistory.chat_turns && projectHistory.chat_turns.length > 0) {
+      return projectHistory.chat_turns.map(sanitizeTurn);
+    }
+
+    const rawEvents = projectHistory.events || [];
+    const stepperSteps = rawEvents.filter(
+      (evt: GraphUpdateEvent) => evt.node && !['guardrail', 'user', 'summary', 'status'].includes(evt.node)
+    );
+
+    const summaryEvt = rawEvents.find((e: GraphUpdateEvent) => e.node === 'summary');
+    const summaryMsg =
+      projectHistory.summary_message ||
+      summaryEvt?.message ||
+      (projectHistory.react_code ? 'I have generated the React component prototype with your requested design.' : null);
+
+    if (projectHistory.user_request || summaryMsg || stepperSteps.length > 0) {
+      const rawTurn: ChatTurn = {
+        id: `turn-history-${projectId}`,
+        userPrompt: projectHistory.user_request || 'Generate UI Prototype',
+        attachedFiles: projectHistory.files || [],
+        assistantMessage: summaryMsg || undefined,
+        steps: stepperSteps,
+        suggestions: projectHistory.suggestions || summaryEvt?.suggestions || [],
+        status: (projectHistory.status === 'failed' ? 'error' : 'completed') as ChatTurn['status'],
+        error: projectHistory.error,
+      };
+      return [sanitizeTurn(rawTurn)];
+    }
+
+    return [];
+  }, [projectHistory, projectId, isGenerating]);
+
+  // Combine historical chat turns with completed session turns and active in-flight live turn
+  const chatTurns = useMemo(() => {
+    const sessionCompleted = runState?.completedTurns || [];
+    const turns: ChatTurn[] = [...historyTurns];
+    const turnMap = new Map<string, ChatTurn>();
+    for (const t of turns) {
+      turnMap.set(t.id, t);
+    }
+
+    // Only add sessionCompleted turns if they aren't already represented in history
+    for (const st of sessionCompleted) {
+      if (turnMap.has(st.id)) continue;
+      // Prevent duplicate by prompt if history already contains this prompt
+      const isAlreadyInHistory = turns.some(
+        (ht) => ht.userPrompt.trim() === st.userPrompt.trim()
+      );
+      if (!isAlreadyInHistory) {
+        turns.push(st);
+        turnMap.set(st.id, st);
+      }
+    }
+
+    if (runState?.liveTurn) {
+      const live = runState.liveTurn;
+      let matchIdx = turns.findIndex((t) => t.id === live.id);
+
+      // If the live turn was created with a generic placeholder (e.g. from pauseForClarification or answerClarification),
+      // merge it into the existing active turn rather than spawning a duplicate "Clarification" user bubble!
+      if (matchIdx < 0 && (live.userPrompt === 'Clarification' || live.userPrompt === 'UI Generation Request') && turns.length > 0) {
+        matchIdx = turns.length - 1;
+      }
+
+      if (matchIdx >= 0) {
+        turns[matchIdx] = {
+          ...turns[matchIdx],
+          ...live,
+          userPrompt: (live.userPrompt === 'Clarification' || live.userPrompt === 'UI Generation Request')
+            ? turns[matchIdx].userPrompt
+            : live.userPrompt,
+          steps: (live.steps && live.steps.length > 0) ? live.steps : (turns[matchIdx].steps || []),
+          clarification: live.clarification !== undefined ? live.clarification : turns[matchIdx].clarification,
+          answeredClarification: live.answeredClarification || turns[matchIdx].answeredClarification,
+        };
+      } else {
+        turns.push(live);
+      }
+    }
+
+    // Collapse only the same turn recorded twice. A new follow-up keeps its own steps
+    // even when the prompt text matches the previous run.
+    const deduped: ChatTurn[] = [];
+    for (const turn of turns) {
+      if (deduped.length > 0) {
+        const prev = deduped[deduped.length - 1];
+        if (prev.id === turn.id) {
+          deduped[deduped.length - 1] = {
+            ...prev,
+            ...turn,
+            steps: (turn.steps && turn.steps.length > 0) ? turn.steps : (prev.steps || []),
+            clarification: turn.clarification ?? prev.clarification,
+            answeredClarification: turn.answeredClarification ?? prev.answeredClarification,
+            status: (turn.status === 'error' || prev.status === 'error')
+              ? 'error'
+              : (isGenerating && (turn.status === 'working' || prev.status === 'working'))
+                ? 'working'
+                : (turn.status || prev.status),
+          };
+          continue;
+        }
+      }
+      deduped.push(turn);
+    }
+
+    return deduped;
+  }, [historyTurns, runState?.completedTurns, runState?.liveTurn, isGenerating]);
+
+  // Invalidate and refresh query cache when generation finishes
+  const prevIsGenerating = useRef(isGenerating);
+  useEffect(() => {
+    if (prevIsGenerating.current && !isGenerating && projectId) {
+      queryClient.invalidateQueries({ queryKey: ['project-history', projectId] });
+      queryClient.invalidateQueries({ queryKey: ['projects'] });
+    }
+    prevIsGenerating.current = isGenerating;
+  }, [isGenerating, projectId, queryClient]);
+
+  // Active steps/events
+  const events = useMemo(() => {
+    if (runState?.events && runState.events.length > 0) {
+      return runState.events;
+    }
+    return projectHistory?.events || [];
+  }, [runState?.events, projectHistory?.events]);
+
+  // Project files
+  const projectFiles = useMemo(() => {
+    const fromHistory = projectHistory?.files || [];
+    return Array.from(new Set([...fromHistory, ...localProjectFiles]));
+  }, [projectHistory?.files, localProjectFiles]);
+
+  // Historical generation version tracking
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+
+  // If a specific historical turn is selected, find its code artifacts
+  const selectedTurn = useMemo(() => {
+    if (!activeTurnId) return null;
+    return historyTurns.find((t) => t.id === activeTurnId) || null;
+  }, [activeTurnId, historyTurns]);
+
+  // UI Artifacts: Code & Screenshot (active turn or latest runState/history)
+  const reactCode = selectedTurn?.react_code || runState?.reactCode || projectHistory?.react_code || null;
+  const screenshotUrl = selectedTurn?.screenshot_url || runState?.screenshotUrl || projectHistory?.screenshot_url || null;
+
+  // Multi-file artifacts (with backward compat fallback)
+  const generatedFiles = useMemo(() => {
+    if (selectedTurn?.generated_files) return selectedTurn.generated_files;
+    if (runState?.generatedFiles) return runState.generatedFiles;
+    if (projectHistory?.generated_files) return projectHistory.generated_files;
+    if (reactCode) return { 'src/App.tsx': reactCode };
+    return null;
+  }, [selectedTurn?.generated_files, runState?.generatedFiles, projectHistory?.generated_files, reactCode]);
+
+  const generatedDependencies = useMemo(() => {
+    if (selectedTurn?.generated_dependencies) return selectedTurn.generated_dependencies;
+    if (runState?.generatedDependencies) return runState.generatedDependencies;
+    if (projectHistory?.generated_dependencies) return projectHistory.generated_dependencies;
+    return {};
+  }, [selectedTurn?.generated_dependencies, runState?.generatedDependencies, projectHistory?.generated_dependencies]);
+
+  // Suggestions
+  const suggestions = useMemo(() => {
+    if (localSuggestions.length > 0) return localSuggestions;
+    if (runState?.suggestions && runState.suggestions.length > 0) return runState.suggestions;
+    return projectHistory?.suggestions || [];
+  }, [localSuggestions, runState?.suggestions, projectHistory?.suggestions]);
+
+  // Dynamic application routes: comes from backend (turn, runState, or projectHistory)
+  // or derived intelligently from generated UI files/views (never dummy mock routes)
+  const routes: RouteOption[] = useMemo(() => {
+    // 1. Check active/selected historical turn
+    if (selectedTurn?.routes && selectedTurn.routes.length > 0) {
+      return selectedTurn.routes;
+    }
+    // 2. Check live run state or project history
+    if (runState?.routes && runState.routes.length > 0) {
+      return runState.routes;
+    }
+    if (projectHistory?.routes && projectHistory.routes.length > 0) {
+      return projectHistory.routes;
+    }
+
+    // 3. Fallback: Parse from generatedFiles structure or views
+    if (generatedFiles && Object.keys(generatedFiles).length > 0) {
+      const derived: RouteOption[] = [];
+      const fileKeys = Object.keys(generatedFiles);
+
+      // Check for view/screen files (e.g. src/views/CoursesView.tsx, src/pages/Quiz.tsx)
+      const viewFiles = fileKeys.filter(
+        (k) => k.includes('/views/') || k.includes('/screens/') || k.includes('/pages/')
+      );
+      if (viewFiles.length > 0) {
+        derived.push({ path: '/', label: 'Overview', hasInspect: true });
+        for (const vf of viewFiles) {
+          const basename = vf.split('/').pop()?.replace(/\.(tsx|jsx|ts|js)$/, '') || '';
+          const cleanName = basename.replace(/(View|Screen|Page)$/, '');
+          if (cleanName && cleanName.toLowerCase() !== 'app' && cleanName.toLowerCase() !== 'overview') {
+            const path = `/${cleanName.toLowerCase()}`;
+            if (!derived.some((r) => r.path === path)) {
+              derived.push({
+                path,
+                label: cleanName.replace(/([A-Z])/g, ' $1').trim(),
+              });
+            }
+          }
+        }
+        if (derived.length > 1) return derived;
+      }
+
+      // Check App.tsx for `currentScreen === '...'` or `activeTab === '...'`
+      const appCode = generatedFiles['src/App.tsx'] || generatedFiles['/src/App.tsx'] || '';
+      if (appCode) {
+        const screenMatches = Array.from(
+          appCode.matchAll(/(?:currentScreen|activeTab|screen|view)\s*===?\s*['"]([a-zA-Z0-9_-]+)['"]/g)
+        );
+        if (screenMatches.length > 0) {
+          const seen = new Set<string>();
+          const fromScreens: RouteOption[] = [{ path: '/', label: 'Overview', hasInspect: true }];
+          seen.add('overview');
+          seen.add('home');
+          seen.add('');
+          for (const m of screenMatches) {
+            const sName = m[1].toLowerCase();
+            if (!seen.has(sName)) {
+              seen.add(sName);
+              const label = sName.charAt(0).toUpperCase() + sName.slice(1);
+              fromScreens.push({
+                path: `/${sName}`,
+                label,
+              });
+            }
+          }
+          if (fromScreens.length > 1) return fromScreens;
+        }
+      }
+    }
+
+    return [{ path: '/', label: 'Overview', hasInspect: true }];
+  }, [selectedTurn?.routes, runState?.routes, projectHistory?.routes, generatedFiles]);
+
+  // Error
+  const error = runState?.error || null;
+
+  // Trigger stream generation
+  const streamGeneration = useCallback(
+    async (
+      userRequest: string,
+      attachedFiles?: string[],
+      mode: 'plan' | 'build' = 'plan',
+      overrideProjectId?: string
+    ) => {
+      const targetProjectId = overrideProjectId || projectId;
+      if (!targetProjectId) {
+        console.error('[useStreamGeneration] Missing projectId');
+        return;
+      }
+
+      const filesForTurn = attachedFiles && attachedFiles.length > 0 ? attachedFiles : [];
+      if (filesForTurn.length > 0) {
+        setLocalProjectFiles((prev) => Array.from(new Set([...prev, ...filesForTurn])));
+      }
+      setLocalSuggestions([]);
+      setActiveTurnId(null); // Reset to view latest generation on new prompts
+
+      // Start the decoupled background stream
+      await streamService.startGeneration(targetProjectId, userRequest, filesForTurn, mode);
+    },
+    [projectId]
+  );
+
+  const retryGeneration = useCallback(
+    async (
+      turnId: string,
+      userPrompt: string,
+      mode: 'plan' | 'build' = 'plan'
+    ) => {
+      if (isGenerating || !projectId) return;
+      // 1. Remove the failed turn from local Zustand state so it disappears immediately
+      useGenerationStore.getState().removeTurn(projectId, turnId);
+      // 2. Remove from React Query history cache optimistically
+      queryClient.setQueryData(['project-history', projectId], (old: any) => {
+        if (!old) return old;
+        return {
+          ...old,
+          chat_turns: (old.chat_turns || []).filter((t: any) => t.id !== turnId),
+        };
+      });
+      // 3. Restart stream with the same turnId for clean idempotency
+      await streamService.startGeneration(projectId, userPrompt, [], mode, turnId);
+    },
+    [projectId, isGenerating, queryClient]
+  );
+
+  const stopGeneration = useCallback(async () => {
+    if (!projectId) return;
+    await streamService.stopGeneration(projectId);
+  }, [projectId]);
+
+  const addProjectFile = useCallback((filename: string) => {
+    setLocalProjectFiles((prev) => Array.from(new Set([...prev, filename])));
+  }, []);
+
+  const resumeGeneration = useCallback(
+    async (
+      answer: string,
+      action: 'answer' | 'skip' = 'answer',
+      category?: string,
+      payload?: Record<string, any>
+    ) => {
+      if (!projectId) return;
+      await streamService.resumeGeneration(projectId, answer, action, category, payload);
+    },
+    [projectId]
+  );
+
+  return {
+    chatTurns,
+    events,
+    projectFiles,
+    addProjectFile,
+    isGenerating,
+    isLoadingHistory,
+    projectTitle: runState?.projectTitle || projectHistory?.title || null,
+    error,
+    suggestions,
+    setSuggestions: setLocalSuggestions,
+    streamGeneration,
+    retryGeneration,
+    stopGeneration,
+    resumeGeneration,
+    clarification: runState?.clarification || null,
+    screenshotUrl,
+    reactCode,
+    generatedFiles,
+    generatedDependencies,
+    activeTurnId,
+    setActiveTurnId,
+    routes,
+    versions: projectHistory?.versions || [],
+  };
+}
