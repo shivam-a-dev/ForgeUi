@@ -1,108 +1,175 @@
+<div align="center">
+
+<img src="docs/assets/hero-banner-ai.jpg" alt="ForgeUI — Autonomous Multi-Agent React Prototype & UI Engineering Platform" width="100%" />
+
+<br /><br />
+
+<img src="docs/assets/logo.svg" alt="ForgeUI Logo" width="72" height="72" />
+
 # ForgeUI
 
-**Autonomous Multi-Agent React Prototype & UI Engineering Platform** powered by **LangGraph**, **Next.js + Sandpack**, **In-Memory TypeScript Compiler Verification**, and **Headless Playwright Visual Auditing**.
+**Autonomous Multi-Agent React Prototype & UI Engineering Platform**  
+*Plan, generate, type-check, and visually audit interactive React + Tailwind apps inside a live headless browser.*
 
-ForgeUI turns natural-language prompts, voice input, and reference design screenshots into complete, multi-file, interactive React + Tailwind applications—verifying them visually in a live headless browser before delivering them to the workspace.
+<p>
+  <img src="https://img.shields.io/badge/LangGraph-Multi--Agent-6366F1?style=for-the-badge&logo=langchain&logoColor=white" alt="LangGraph" />
+  <img src="https://img.shields.io/badge/Next.js-App_Router-090B10?style=for-the-badge&logo=nextdotjs&logoColor=white" alt="Next.js" />
+  <img src="https://img.shields.io/badge/FastAPI-Python_3.11+-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/Sandpack-Live_ESM-00C2FF?style=for-the-badge&logo=codesandbox&logoColor=white" alt="Sandpack" />
+  <img src="https://img.shields.io/badge/Playwright-Visual_QA-10B981?style=for-the-badge&logo=playwright&logoColor=white" alt="Playwright" />
+  <img src="https://img.shields.io/badge/Supabase-Auth_%26_Storage-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white" alt="Supabase" />
+</p>
+
+<p>
+  <a href="#-why-forgeui">Features</a> •
+  <a href="#-self-healing-visual-pipeline">Self-Healing Pipeline</a> •
+  <a href="#-architecture">Architecture</a> •
+  <a href="#-quick-start">Quick Start</a> •
+  <a href="#-zero-touch-model-swapping">Model Swapping</a> •
+  <a href="#-verification--commands">Commands</a>
+</p>
+
+</div>
 
 ---
 
-## Key Capabilities
+## ⚡ Why ForgeUI?
 
-- **Multi-Agent LangGraph Pipeline**: Specialized nodes for Guardrail, Dynamic Clarification (`interrupt()`), Semantic Scope & Intent Routing, Specialist Swarm Planning, Bespoke Brand Emblem Generation, Multi-File Codegen, Playwright Rendering, Multimodal Visual Critique, Surgical Syntax Fixing, and Aesthetic Refinement.
-- **Content-Preserving Multimodal Redesigns**: Separates a reference screenshot's *visual language* (palette, surface lighting, corner radii, typography, layout grammar) from the existing product's *domain content* via LLM-extracted Content Inventories (`ContentInventory`) and `[BEFORE]` / `[REFERENCE]` / `[OUTPUT]` comparative visual critique.
-- **Live Browser QA & CDP Screencast**: Streams real-time 30 FPS Chrome DevTools Protocol (CDP) frames to the frontend while an autonomous Browser QA Agent tests desktop (`1280x800`) and mobile (`375x812`) viewports, drawers, navigation routes, and interactive controls.
-- **Universal ESM VFS Linker & TypeScript Semantic Pre-Flight**:
-  - Automatically normalizes dual `export default` + named `export { ... }` across all generated `.tsx`/`.jsx` modules.
-  - Reconciles cross-file relative imports and verifies every `lucide-react` icon against the installed icon export table.
-  - Runs sub-second in-memory TypeScript AST & semantic checks (`ts.createProgram`) to catch property mismatches (e.g. `TS2339`) and invalid JSX elements before browser boot.
-- **Version-Aware History & Atomic Rollback**: Tracks `v1..vN` generation snapshots in Supabase, supports restoring lost components from earlier versions, and enforces atomic rollback if a follow-up turn ends with an unresolved compile or runtime render error.
-- **Zero-Touch Model Swapping**: Switch primary coder, visual critic, or fast router models between **Claude**, **OpenAI GPT/o-series**, **Google Gemini**, **Mistral/Codestral**, **Groq**, or **OpenRouter** via a single `.env` line (`CODER_MODEL`, `CRITIC_MODEL`, `FAST_MODEL_NAME`).
+Most AI UI generators stop after emitting raw JSX—leaving broken imports, missing exports, `$NaN` field mismatches, or wiped-out dashboards on follow-up edits. **ForgeUI treats UI generation as a closed-loop engineering pipeline**: every build is compiled in-memory, rendered in Sandpack, driven by a Playwright QA agent, and audited visually before it reaches your screen.
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🧠 Multi-Agent LangGraph Swarm</h3>
+      <p>
+        Dedicated nodes for <strong>Guardrail</strong>, <strong>Dynamic Clarification</strong> (<code>interrupt()</code>),
+        <strong>Semantic Intent Routing</strong>, <strong>Specialist Swarm Planning</strong>,
+        <strong>Bespoke Logo Generation</strong>, and <strong>Multi-File Codegen</strong>.
+      </p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎨 Content-Preserving Redesigns</h3>
+      <p>
+        Extracts a model-derived <code>ContentInventory</code> before broad edits and separates a reference image's
+        <strong>visual language</strong> from your product's <strong>domain data, KPI cards, charts, and tables</strong>.
+      </p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🔗 Universal ESM Linker &amp; TS Pre-Flight</h3>
+      <p>
+        Normalizes dual <code>export default</code> + named exports, verifies every <code>lucide-react</code> icon against
+        installed exports, and runs in-memory <code>ts.createProgram</code> semantic checks before browser boot.
+      </p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>👁️ Live 30 FPS CDP Visual QA &amp; Rollback</h3>
+      <p>
+        Streams real-time Chrome DevTools Protocol frames while auditing desktop (<code>1280×800</code>) and mobile
+        (<code>375×812</code>) viewports. Unresolved errors trigger <strong>Tier-4 Atomic Rollback</strong> to protect working versions.
+      </p>
+    </td>
+  </tr>
+</table>
+
+<br />
+
+<div align="center">
+  <img src="docs/assets/hero-banner.png" alt="ForgeUI Studio Workspace & Live Agent Timeline" width="100%" />
+  <sub><i>ForgeUI Tactile Midnight Studio — split-pane agent timeline, live Sandpack preview, and Playwright Visual Critic verification.</i></sub>
+</div>
 
 ---
 
-## Monorepo Architecture
+## 🔄 Self-Healing Visual Pipeline
 
-```text
-forge-ui/
-├── Makefile                        # Unified dev, install, build, clean & reset commands
-├── package.json                    # Root workspace scripts (concurrently orchestrator)
-└── apps/
-    ├── api/                        # Python 3.11+ FastAPI + LangGraph Backend (:8000)
-    │   ├── main.py                 # FastAPI app & CORS / router registration
-    │   ├── config.py               # Typed Pydantic Settings (.env loader)
-    │   ├── models.py               # Universal multi-provider LLM factory & fallback cascades
-    │   ├── graph.py                # LangGraph state machine & Postgres checkpointer
-    │   ├── schemas.py              # Pydantic structured-output contracts & ForgeState
-    │   ├── prompts.py              # System prompts for planning, codegen, routing & critique
-    │   ├── nodes/                  # Modular graph nodes (clarify, router, codegen, critic, etc.)
-    │   ├── renderer/               # Playwright BrowserAgent, LLM QA Agent & Sandpack/HTML sandboxes
-    │   ├── services/               # RunManager SSE streamer, AST/TS validator, content inventory & history
-    │   ├── .env.example            # Backend environment template
-    │   └── pyproject.toml          # Python dependencies managed by uv
-    └── web/                        # Next.js App Router Frontend + Sandpack (:3000)
-        ├── app/                    # Workspace dashboard, auth routes & headless /preview-render
-        ├── components/             # Chat workspace, LiveAgentViewer, SandpackPreview & UI kit
-        ├── hooks/                  # Streaming, voice recording, image paste & project hooks
-        ├── lib/                    # Sandpack multi-file ESM bundler transform & API client
-        ├── services/               # SSE client stream service
-        ├── store/                  # Zustand generation & project stores
-        ├── .env.example            # Frontend environment template
-        └── package.json            # Frontend dependencies
-```
+<div align="center">
+  <img src="docs/assets/self-healing-pipeline.png" alt="ForgeUI 4-Stage Self-Healing Generation & Visual Verification Loop" width="100%" />
+</div>
 
-### LangGraph Execution Flow
+<details>
+<summary><strong>View Full LangGraph State Machine Diagram</strong></summary>
 
 ```mermaid
 flowchart LR
-    Start([User Prompt / Image]) --> Guardrail[guardrail]
+    Start([User Prompt / Image / Voice]) --> Guardrail[guardrail]
     Guardrail --> Clarify[clarify / clarify_input]
-    Clarify --> Router[router]
+    Clarify --> Router[router · Multimodal Intent & Version History]
     Router -->|Greenfield| Planner[planner -> workers -> synthesize]
-    Router -->|Surgical / Redesign| Patch[patch]
+    Router -->|Surgical / Redesign / Restore| Patch[patch]
     Router -->|Feature Extension| Evolve[evolve]
     Planner --> Logo[generate_logo]
     Patch --> Codegen[generate_code]
     Evolve --> Codegen
     Logo --> Codegen
-    Codegen --> Render[render_ui\nSandpack + Playwright]
-    Render --> Critic[visual_critic]
+    Codegen --> Render[render_ui · Sandpack + Playwright]
+    Render --> Critic[visual_critic · BEFORE / REF / OUTPUT]
     Critic -->|Approved| Summary([summary -> Persist vN])
-    Critic -->|Compile / Runtime Error| SyntaxFixer[syntax_fixer]
-    Critic -->|Visual / Layout Issue| Refiner[visual_refiner]
+    Critic -->|Compile / Runtime Error| SyntaxFixer[syntax_fixer · VFS + TS Diagnostics]
+    Critic -->|Visual / Layout Issue| Refiner[visual_refiner · Multimodal Polish]
     SyntaxFixer --> Render
     Refiner --> Render
 ```
 
+</details>
+
 ---
 
-## Quick Start
+## 🏗 Architecture
+
+```text
+forge-ui/
+├── Makefile                        # Unified dev, install, build, clean & reset orchestrator
+├── package.json                    # Root workspace scripts (concurrently)
+├── docs/assets/                    # Studio banners, logo & pipeline graphics
+└── apps/
+    ├── api/                        # Python 3.11+ FastAPI + LangGraph Backend (:8000)
+    │   ├── main.py                 # FastAPI entrypoint & CORS/router setup
+    │   ├── config.py               # Typed Pydantic Settings (.env loader)
+    │   ├── models.py               # Multi-provider LLM factory & fallback cascades
+    │   ├── graph.py                # LangGraph workflow & PostgresSaver checkpointer
+    │   ├── schemas.py              # Structured-output schemas & ForgeState
+    │   ├── nodes/                  # Modular nodes (clarify, router, codegen, critic, refiner, syntax_fixer)
+    │   ├── renderer/               # Playwright BrowserAgent, LLM QA Agent & Sandpack/HTML sandboxes
+    │   ├── services/               # RunManager SSE, VFS AST/TS validator, content inventory & version history
+    │   ├── .env.example            # Backend environment template
+    │   └── pyproject.toml          # Python dependencies (uv)
+    └── web/                        # Next.js App Router Frontend + Sandpack (:3000)
+        ├── app/                    # Studio workspace, auth routes & headless /preview-render
+        ├── components/             # Chat workspace, LiveAgentViewer, SandpackPreview & UI kit
+        ├── hooks/                  # Streaming, voice recording, image paste & project hooks
+        ├── lib/                    # Sandpack multi-file ESM transform & API client
+        ├── store/                  # Zustand generation & project state
+        ├── .env.example            # Frontend environment template
+        └── package.json            # Frontend dependencies
+```
+
+---
+
+## 🚀 Quick Start
 
 ### 1. Prerequisites
-- **Node.js**: v20+
-- **Python**: v3.11+
-- **uv** (Python package manager):
-  ```bash
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  ```
+- **Node.js** `v20+`
+- **Python** `v3.11+` and **[uv](https://docs.astral.sh/uv/)** (`curl -LsSf https://astral.sh/uv/install.sh | sh`)
 - **Playwright Chromium** (for headless visual rendering & QA):
   ```bash
   cd apps/api && uv run playwright install chromium
   ```
-- A **Supabase** project (Auth, Postgres database for `projects`/`messages` + LangGraph checkpoints, and a Storage bucket named `forge-ui-documents`).
+- A **Supabase** project (Auth, Postgres for `projects`/`messages` + LangGraph checkpoints, and a Storage bucket named `forge-ui-documents`).
 
-### 2. Install Dependencies
-From the repository root:
+### 2. Install & Configure
 ```bash
+# 1. Install Python & Node dependencies across the monorepo
 make install
-```
 
-### 3. Configure Environment Variables
-Copy the example templates in both `apps/api` and `apps/web` and fill in your credentials:
-
-```bash
+# 2. Copy environment templates and add your API keys
 cp apps/api/.env.example apps/api/.env
 cp apps/web/.env.example apps/web/.env
 ```
+
+<details>
+<summary><strong>Environment Variables Reference (<code>apps/api/.env</code> &amp; <code>apps/web/.env</code>)</strong></summary>
 
 #### Backend (`apps/api/.env`)
 | Variable | Required | Description |
@@ -116,13 +183,13 @@ cp apps/web/.env.example apps/web/.env
 | `SUPABASE_URL` | Yes | Supabase project URL (`https://<ref>.supabase.co`) |
 | `SUPABASE_SECRET_KEY` | Yes | Supabase service role / secret key |
 | `SUPABASE_BUCKET` | No | Storage bucket for screenshots, logos & VFS files (default: `forge-ui-documents`) |
-| `SUPABASE_DB_URL` | Yes | Direct Postgres connection URI for LangGraph `PostgresSaver` checkpointer |
-| `FRONTEND_URL` | No | Next.js origin used by headless Sandpack renderer (default: `http://localhost:3000`) |
-| `MAX_REPAIR_ATTEMPTS` | No | Maximum self-healing critic/refiner iterations per turn (default: `5`) |
-| `SANDBOX_PROVIDER` | No | Visual render sandbox: `sandpack` (default), `fallback_html`, or `docker` |
-| `CODER_MODEL` | No | Override primary codegen/refiner model (e.g. `claude-3-7-sonnet`, `gpt-4o`, `gemini-2.5-pro`) |
-| `CRITIC_MODEL` | No | Override multimodal visual critic & router model (e.g. `claude-3-5-sonnet`, `gpt-4o`) |
-| `FAST_MODEL_NAME` | No | Override lightweight summary/router model (e.g. `gemini-flash-lite-latest`, `gpt-4o-mini`) |
+| `SUPABASE_DB_URL` | Yes | Direct Postgres URI for LangGraph `PostgresSaver` checkpointer |
+| `FRONTEND_URL` | No | Next.js origin for headless Sandpack renderer (default: `http://localhost:3000`) |
+| `MAX_REPAIR_ATTEMPTS` | No | Max critic/refiner self-healing iterations per turn (default: `5`) |
+| `SANDBOX_PROVIDER` | No | Render sandbox: `sandpack` (default), `fallback_html`, or `docker` |
+| `CODER_MODEL` | No | Override primary codegen/refiner model |
+| `CRITIC_MODEL` | No | Override multimodal visual critic & router model |
+| `FAST_MODEL_NAME` | No | Override lightweight summary/router model |
 | `ANTHROPIC_API_KEY` | No | Direct Anthropic key when using `claude-*` models without OpenRouter |
 
 #### Frontend (`apps/web/.env`)
@@ -131,32 +198,42 @@ cp apps/web/.env.example apps/web/.env
 | `NEXT_PUBLIC_SUPABASE_URL` | Yes | Supabase project URL (`https://<ref>.supabase.co`) |
 | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Yes | Supabase anon / publishable client key |
 
-### 4. Start Development Servers
-Launch both the FastAPI backend (`http://localhost:8000`) and Next.js frontend (`http://localhost:3000`) concurrently:
+</details>
+
+### 3. Launch Development Servers
+Start both **FastAPI (`:8000`)** and **Next.js (`:3000`)** concurrently:
 ```bash
 make dev
 ```
-
-Or run each service independently:
-```bash
-make dev-api   # FastAPI backend on :8000
-make dev-web   # Next.js frontend on :3000
-```
+Or start each service individually with `make dev-api` and `make dev-web`.
 
 ---
 
-## Useful Commands & Verification
+## 🔀 Zero-Touch Model Swapping
 
-```bash
-# Run Sandpack multi-file ESM transform unit tests
-node --test apps/web/lib/sandpackTransform.test.mjs
+ForgeUI defaults to a resilient free-tier **Gemini + Codestral** cascade out of the box, and lets you upgrade any role to frontier models via a single line in `apps/api/.env`—no code edits required:
 
-# Production Next.js build check
-make build-web
-
-# Clean local build caches & temporary render outputs
-make clean
-
-# Reset Supabase tables, storage artifacts, and LangGraph checkpoints
-make reset-data
+```env
+CODER_MODEL=claude-3-7-sonnet
+CRITIC_MODEL=claude-3-5-sonnet
+FAST_MODEL_NAME=gemini-flash-lite-latest
 ```
+
+| Provider | Example `CODER_MODEL` / `CRITIC_MODEL` Values | Routing |
+|---|---|---|
+| **Anthropic** | `claude-3-7-sonnet`, `claude-3-5-sonnet` | Direct via `ANTHROPIC_API_KEY` or auto-fallback to OpenRouter |
+| **OpenAI** | `gpt-4o`, `gpt-4o-mini`, `o3-mini` | Direct via `OPENAI_API_KEY` |
+| **Google Gemini** | `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-flash-lite-latest` | Direct via `GEMINI_API_KEY` |
+| **OpenRouter** | `openrouter/anthropic/claude-3.7-sonnet` | Via `OPENROUTER_API_KEY` |
+| **Mistral / Groq** | `codestral-latest`, `groq/llama-3.3-70b-versatile` | Via `MISTRAL_API_KEY` / `GROQ_API_KEY` |
+
+---
+
+## 🧪 Verification & Commands
+
+| Command | Purpose |
+|---|---|
+| `node --test apps/web/lib/sandpackTransform.test.mjs` | Run Sandpack multi-file ESM transform & dual-export unit tests |
+| `make build-web` | Run production Next.js build check |
+| `make clean` | Clean local `.next`, `__pycache__`, and temporary render `output/` |
+| `make reset-data` | Reset Supabase tables, storage artifacts, and LangGraph checkpoints |
