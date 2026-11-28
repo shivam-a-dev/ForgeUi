@@ -29,12 +29,12 @@ __pycache__/
 htmlcov/
 
 # Local Output & Transients
-output/
-*/output/
-uploads/
-*/uploads/
-workspace/
-*/workspace/
+/output/
+apps/api/output/
+/uploads/
+apps/api/uploads/
+/workspace/
+apps/api/workspace/
 *.db
 *.sqlite*
 *.log
