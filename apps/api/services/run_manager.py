@@ -1,5 +1,7 @@
 import os
 import shutil
+import subprocess
+import tempfile
 import asyncio
 import base64
 import json
@@ -13,9 +15,73 @@ from models import fast_model
 from schemas import ProjectContext
 from supabase import create_client
 from langgraph.types import Command
+from utils.project_title import derive_fallback_title, extract_llm_text, is_placeholder_title
 
 settings = get_settings()
 supabase = create_client(settings.supabase_url, settings.supabase_secret_key.get_secret_value())
+
+
+def _compress_image_for_vision(img_bytes: bytes, mime_type: str, max_dim: int = 1280) -> tuple[bytes, str]:
+    """
+    Downscales large uploaded screenshots (>1280px or >120KB) to JPEG quality 82 so multimodal
+    vision calls don't burn 8k-12k prompt tokens on raw 4K retina PNGs.
+    """
+    if not img_bytes or mime_type in ("image/svg+xml", "image/gif") or len(img_bytes) < 120_000:
+        return img_bytes, mime_type
+
+    # 1. Try Pillow if installed
+    try:
+        from io import BytesIO
+        from PIL import Image
+
+        with Image.open(BytesIO(img_bytes)) as im:
+            im.thumbnail((max_dim, max_dim))
+            if im.mode in ("RGBA", "P", "LA"):
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                bg.paste(im, mask=im.split()[-1] if im.mode in ("RGBA", "LA") else None)
+                im = bg
+            elif im.mode != "RGB":
+                im = im.convert("RGB")
+            out = BytesIO()
+            im.save(out, format="JPEG", quality=82, optimize=True)
+            compressed = out.getvalue()
+            if compressed and len(compressed) < len(img_bytes):
+                return compressed, "image/jpeg"
+    except Exception:
+        pass
+
+    # 2. Fallback: macOS built-in `sips` (zero extra Python dependencies)
+    sips_bin = shutil.which("sips")
+    if sips_bin:
+        in_path = None
+        out_path = None
+        try:
+            ext = ".png" if "png" in mime_type else (".webp" if "webp" in mime_type else ".jpg")
+            with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf_in:
+                tf_in.write(img_bytes)
+                in_path = tf_in.name
+            out_path = in_path + ".compressed.jpg"
+            proc = subprocess.run(
+                [sips_bin, "-Z", str(max_dim), "-s", "format", "jpeg", "-s", "formatOptions", "82", in_path, "--out", out_path],
+                capture_output=True,
+                timeout=10,
+            )
+            if proc.returncode == 0 and os.path.exists(out_path):
+                with open(out_path, "rb") as f:
+                    compressed = f.read()
+                if compressed and len(compressed) < len(img_bytes):
+                    return compressed, "image/jpeg"
+        except Exception:
+            pass
+        finally:
+            for p in (in_path, out_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
+    return img_bytes, mime_type
 
 
 @dataclass
@@ -41,6 +107,7 @@ class ActiveRun:
     final_summary_msg: str | None = None
     final_suggestions: list[str] = field(default_factory=list)
     error_msg: str | None = None
+    used_fallback_title: bool = False
 
 
 class RunManager:
@@ -148,6 +215,76 @@ class RunManager:
             run.task = task
             return run
 
+    async def _auto_title_project(
+        self,
+        run: ActiveRun,
+        raw_user_request: str,
+        user_prompt: str,
+        attached_files: list[str],
+    ) -> None:
+        """Non-blocking background coroutine: titles a 'New Project' concurrently with graph execution."""
+        project_id = run.project_id
+        try:
+            proj_record = await asyncio.to_thread(
+                lambda: supabase.table("projects").select("title").eq("id", project_id).execute()
+            )
+            current_title = proj_record.data[0].get("title") if proj_record.data else ""
+            if not is_placeholder_title(current_title):
+                return
+
+            title_input = user_prompt if len(raw_user_request.split()) < 3 and attached_files else raw_user_request
+            title_prompt = (
+                f"Create a 3-4 word title for a project based on this prompt: {title_input}. "
+                f"Reply with ONLY the plain title without markdown, quotes, or asterisks."
+            )
+            clean_title = ""
+            try:
+                title_response = await asyncio.wait_for(
+                    fast_model.ainvoke([{"role": "user", "content": title_prompt}]),
+                    timeout=10.0,
+                )
+                clean_title = extract_llm_text(title_response.content)
+            except Exception as title_err:
+                print(f"[RunManager] Async title generation timed out or failed: {title_err}")
+
+            if is_placeholder_title(clean_title):
+                clean_title = derive_fallback_title(raw_user_request)
+                run.used_fallback_title = True
+
+            await asyncio.to_thread(
+                lambda: supabase.table("projects")
+                .update({"title": clean_title, "updated_at": "NOW()"})
+                .eq("id", project_id)
+                .execute()
+            )
+            self._broadcast(run, {"event": "title_update", "data": json.dumps({"title": clean_title})})
+        except Exception as e:
+            print(f"[RunManager] Title check failed: {e}")
+
+    async def _sync_title_from_blueprint(self, run: ActiveRun) -> None:
+        """Upgrades placeholder or fallback prompt titles to the synthesized blueprint.app_name without blocking the event loop."""
+        project_id = run.project_id
+        try:
+            bp_app_name = (run.final_blueprint or {}).get("app_name", "").strip() if isinstance(run.final_blueprint, dict) else ""
+            if not bp_app_name or bp_app_name.lower() == "forgeui" or is_placeholder_title(bp_app_name):
+                return
+
+            proj_record = await asyncio.to_thread(
+                lambda: supabase.table("projects").select("title").eq("id", project_id).execute()
+            )
+            curr_t = proj_record.data[0].get("title") if proj_record.data else ""
+            if is_placeholder_title(curr_t) or run.used_fallback_title:
+                await asyncio.to_thread(
+                    lambda: supabase.table("projects")
+                    .update({"title": bp_app_name, "updated_at": "NOW()"})
+                    .eq("id", project_id)
+                    .execute()
+                )
+                run.used_fallback_title = False
+                self._broadcast(run, {"event": "title_update", "data": json.dumps({"title": bp_app_name})})
+        except Exception as bp_title_err:
+            print(f"[RunManager] Notice: Blueprint title sync skipped: {bp_title_err}")
+
     def _broadcast(self, run: ActiveRun, sse_event: dict):
         """Append to buffer and push to all current listener queues."""
         run.events.append(sse_event)
@@ -179,6 +316,27 @@ class RunManager:
             except Exception:
                 pass
 
+    def broadcast_node_progress(self, project_id: str | None, node: str, message: str):
+        """Broadcast ephemeral live progress for a long-running node (e.g. file-by-file codegen streaming)."""
+        if not project_id:
+            return
+        run = self._runs.get(project_id)
+        if not run or not run.listeners:
+            return
+        sse_event = {
+            "event": "graph_update",
+            "data": json.dumps({
+                "node": node,
+                "status": "working",
+                "message": message,
+            }),
+        }
+        for q in list(run.listeners):
+            try:
+                q.put_nowait(sse_event)
+            except Exception:
+                pass
+
     async def _stream_graph_execution(
         self,
         run: ActiveRun,
@@ -198,9 +356,23 @@ class RunManager:
         is_blocked = False
         blocked_reason = None
 
+        STEP_INACTIVITY_TIMEOUT_SECONDS = 300.0  # Fail cleanly if any single node produces nothing for 5 minutes
+
         for attempt in range(max_connection_retries):
             try:
-                async for event in graph_app.astream(inputs, config, context=context, stream_mode="updates"):
+                stream_iter = graph_app.astream(inputs, config, context=context, stream_mode="updates").__aiter__()
+                while True:
+                    try:
+                        event = await asyncio.wait_for(
+                            stream_iter.__anext__(),
+                            timeout=STEP_INACTIVITY_TIMEOUT_SECONDS,
+                        )
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        raise TimeoutError(
+                            "Generation timed out waiting for the AI model to respond (5 min inactivity limit). Please click Retry."
+                        )
                     # 1. Handle LangGraph interrupt for human-in-the-loop clarification
                     if "__interrupt__" in event:
                         interrupt_tuple = event["__interrupt__"]
@@ -331,6 +503,16 @@ class RunManager:
                             sse_data["status"] = "completed"
                             if node_output.get("blueprint"):
                                 run.final_blueprint = node_output.get("blueprint")
+                            completed_steps.append(sse_data)
+                            self._broadcast(run, {"event": "graph_update", "data": json.dumps(sse_data)})
+                            # Immediately surface that codegen has started so UI doesn't look stuck on generate_logo
+                            codegen_start = {
+                                "node": "generate_code",
+                                "status": "working",
+                                "message": "Generating multi-file React application...",
+                            }
+                            self._broadcast(run, {"event": "graph_update", "data": json.dumps(codegen_start)})
+                            continue
                         elif node_name == "generate_code":
                             generated_files = node_output.get("generated_files") or {}
                             file_count = len(generated_files)
@@ -521,7 +703,6 @@ class RunManager:
                         file_path = f"projects/{project_id}/{fname}"
                         img_bytes = supabase.storage.from_(settings.supabase_bucket).download(file_path)
                         if img_bytes:
-                            b64_data = base64.b64encode(img_bytes).decode("utf-8")
                             mime_type = "image/png"
                             if fname.lower().endswith(('.jpg', '.jpeg')):
                                 mime_type = "image/jpeg"
@@ -532,14 +713,75 @@ class RunManager:
                             elif fname.lower().endswith('.svg'):
                                 mime_type = "image/svg+xml"
 
+                            orig_size = len(img_bytes)
+                            img_bytes, mime_type = _compress_image_for_vision(img_bytes, mime_type)
+                            b64_data = base64.b64encode(img_bytes).decode("utf-8")
+
                             attached_images.append({
                                 "filename": fname,
                                 "b64": b64_data,
                                 "mime_type": mime_type
                             })
-                            print(f"[RunManager] Loaded attached image for multimodal vision: {fname} ({len(img_bytes)} bytes)")
+                            if len(img_bytes) < orig_size:
+                                print(f"[RunManager] Loaded & compressed attached image for vision: {fname} ({orig_size} -> {len(img_bytes)} bytes, {mime_type})")
+                            else:
+                                print(f"[RunManager] Loaded attached image for multimodal vision: {fname} ({len(img_bytes)} bytes)")
                     except Exception as img_err:
                         print(f"[RunManager] Could not download image {fname} from storage: {img_err}")
+
+            # Capture any external design reference URLs mentioned in the prompt via headless Playwright
+            url_reference_warnings: list[str] = []
+            url_visual_languages: list[str] = []
+            try:
+                from services.url_reference import capture_url_design_reference, extract_reference_urls
+
+                ref_urls = extract_reference_urls(raw_user_request)
+                for ref_url in ref_urls:
+                    self._broadcast(run, {
+                        "event": "graph_update",
+                        "data": json.dumps({
+                            "node": "url_reference",
+                            "status": "working",
+                            "message": f"Inspecting reference URL: {ref_url}",
+                        }),
+                    })
+                    capture_res = await asyncio.to_thread(capture_url_design_reference, ref_url)
+                    if capture_res.get("status") == "ok" and capture_res.get("screenshot_bytes"):
+                        raw_png = capture_res["screenshot_bytes"]
+                        comp_bytes, comp_mime = _compress_image_for_vision(raw_png, "image/png")
+                        domain = capture_res.get("domain", "reference")
+                        attached_images.append({
+                            "filename": f"url-reference-{domain}.jpg",
+                            "b64": base64.b64encode(comp_bytes).decode("utf-8"),
+                            "mime_type": comp_mime,
+                            "source_url": ref_url,
+                            "is_url_reference": True,
+                        })
+                        if capture_res.get("reference_visual_language"):
+                            url_visual_languages.append(capture_res["reference_visual_language"])
+                        ok_evt = {
+                            "node": "url_reference",
+                            "status": "completed",
+                            "message": f"Captured design reference from {domain} (screenshot + live colors & fonts).",
+                        }
+                        self._broadcast(run, {"event": "graph_update", "data": json.dumps(ok_evt)})
+                        completed_steps.append(ok_evt)
+                        print(f"[RunManager] Captured URL design reference from {domain} ({len(comp_bytes)} bytes)")
+                    else:
+                        warn_msg = capture_res.get("user_message") or f"Couldn't read design reference from {ref_url}. Please attach a screenshot instead."
+                        url_reference_warnings.append(warn_msg)
+                        warn_evt = {
+                            "node": "url_reference",
+                            "status": "warning",
+                            "message": f"⚠️ {warn_msg}",
+                        }
+                        self._broadcast(run, {"event": "graph_update", "data": json.dumps(warn_evt)})
+                        completed_steps.append(warn_evt)
+                        print(f"[RunManager] URL design reference unavailable ({capture_res.get('reason_code')}): {warn_msg}")
+            except Exception as url_err:
+                print(f"[RunManager] Notice: URL design reference extraction skipped: {url_err}")
+
+            merged_url_visual_lang = "\n\n".join(url_visual_languages) if url_visual_languages else None
 
             # Retrieve previous code & multi-file state so follow-up modifications preserve canvas state
             existing_code = run.final_react_code
@@ -639,8 +881,9 @@ class RunManager:
                 "content_inventory": None,
                 "restore_version": None,
                 "restore_mode": None,
-                "reference_visual_language": None,
-                "image_intent": None,
+                "reference_visual_language": merged_url_visual_lang,
+                "url_reference_warnings": url_reference_warnings,
+                "image_intent": "design_reference" if url_visual_languages else None,
             }
             context = ProjectContext(project_id=project_id)
 
@@ -658,26 +901,10 @@ class RunManager:
             except Exception as e:
                 print(f"[RunManager] Failed to persist user message: {e}")
 
-            # 2. Auto-generate a title if "New Project" or untitled
-            try:
-                proj_record = supabase.table("projects").select("title").eq("id", project_id).execute()
-                current_title = proj_record.data[0].get("title") if proj_record.data else ""
-                if not current_title or current_title == "New Project":
-                    title_input = user_prompt if len(raw_user_request.split()) < 3 and attached_files else raw_user_request
-                    title_prompt = f"Create a 3-4 word title for a project based on this prompt: {title_input}. Reply with ONLY the plain title without markdown, quotes, or asterisks."
-                    try:
-                        title_response = await asyncio.wait_for(
-                            fast_model.ainvoke([{"role": "user", "content": title_prompt}]),
-                            timeout=5.0
-                        )
-                        clean_title = title_response.content.strip().replace('"', '').replace('*', '').strip()
-                        if clean_title:
-                            supabase.table("projects").update({"title": clean_title, "updated_at": "NOW()"}).eq("id", project_id).execute()
-                            self._broadcast(run, {"event": "title_update", "data": json.dumps({"title": clean_title})})
-                    except Exception as title_err:
-                        print(f"[RunManager] Async title generation timed out or failed: {title_err}")
-            except Exception as e:
-                print(f"[RunManager] Title check failed: {e}")
+            # 2. Fire non-blocking background auto-title task so pipeline starts with zero delay
+            title_task = asyncio.create_task(
+                self._auto_title_project(run, raw_user_request, user_prompt, attached_files)
+            )
 
             # 3. Stream graph execution with auto-retry on transient connection drops
             is_interrupted, is_blocked, blocked_reason = await self._stream_graph_execution(
@@ -772,6 +999,13 @@ class RunManager:
             except Exception as e:
                 print(f"[RunManager] Failed to persist assistant message: {e}")
 
+            if not title_task.done():
+                try:
+                    await asyncio.wait_for(title_task, timeout=2.0)
+                except Exception:
+                    pass
+            await self._sync_title_from_blueprint(run)
+
             run.status = "completed"
             run.completed_at = time.time()
             self._broadcast(run, {"event": "done", "data": json.dumps({"message": "Pipeline finished."})})
@@ -816,10 +1050,18 @@ class RunManager:
                 term in error_msg.lower()
                 for term in ["resource_exhausted", "429", "rate limit", "quota exceeded", "too many requests"]
             )
+            is_overloaded = any(
+                term in error_msg.lower()
+                for term in ["503", "unavailable", "high demand", "overloaded"]
+            )
             display_error = (
                 "Gemini API rate limit reached. Google Free Tier requests are currently throttled. Please wait 30–60 seconds before retrying."
                 if is_rate_limit
-                else error_msg
+                else (
+                    "The AI model is temporarily experiencing high demand (503). Please click Retry in a few seconds."
+                    if is_overloaded
+                    else error_msg
+                )
             )
             print(f"[RunManager] Graph execution failed for project {project_id}: {error_msg} (is_rate_limit={is_rate_limit})")
             run.status = "error"
@@ -1044,6 +1286,8 @@ class RunManager:
                 }).execute()
             except Exception as e:
                 print(f"[RunManager] Failed to persist assistant message after resume: {e}")
+
+            await self._sync_title_from_blueprint(run)
 
             run.status = "completed"
             run.completed_at = time.time()

@@ -2,7 +2,7 @@
 'use client';
 
 import { useRouter, useParams } from 'next/navigation';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useProjectStore } from '@/store/projectStore';
 import { useGenerationStore } from '@/store/generationStore';
@@ -20,7 +20,8 @@ import {
   Pencil,
   Trash2,
 } from 'lucide-react';
-import { Project, ProjectHistory } from '@/lib/types';
+import { Project } from '@/lib/types';
+import { createEmptyHistory, getProjectId, mergeProjectLists } from '@/lib/projectUtils';
 import { Button } from '@/components/ui/button';
 import { Tooltip } from '@/components/ui/tooltip';
 import { ForgeBrand } from '@/components/ui/forge-logo';
@@ -31,20 +32,6 @@ import { Input } from '@/components/ui/input';
 import { Card } from '@/components/ui/card';
 import { Progress } from '@/components/ui/progress';
 import { cn } from 'cn';
-
-const createEmptyHistory = (projectId: string): ProjectHistory => ({
-  project_id: projectId,
-  events: [],
-  files: [],
-  chat_turns: [],
-  status: 'idle',
-  react_code: null,
-  generated_files: null,
-  generated_dependencies: null,
-  screenshot_url: null,
-  summary_message: null,
-  suggestions: [],
-});
 
 interface ProjectSidebarProps {
   initialProjects?: Project[] | null;
@@ -79,12 +66,19 @@ export default function ProjectSidebar({
   const [renameTitle, setRenameTitle] = useState('');
   const [deletingProject, setDeletingProject] = useState<{ id: string; title: string } | null>(null);
 
-  // Combined reactive list: storeProjects has real-time title updates and optimistic additions
-  const projects = storeProjects.length > 0 ? storeProjects : (queryProjects || []);
+  const projects = useMemo(
+    () => mergeProjectLists(queryProjects, storeProjects),
+    [queryProjects, storeProjects]
+  );
 
-  const currentProject = projects.find(p => (p.project_id || p.id) === activeProjectId);
-  const isNewActive = !activeProjectId || currentProject?.title === 'New Project';
-  const recentProjects = projects.filter(p => p.title !== 'New Project');
+  const { currentProject, isNewActive, recentProjects } = useMemo(() => {
+    const current = projects.find((p) => getProjectId(p) === activeProjectId);
+    return {
+      currentProject: current,
+      isNewActive: !activeProjectId || current?.title === 'New Project',
+      recentProjects: projects.filter((p) => p.title !== 'New Project'),
+    };
+  }, [projects, activeProjectId]);
 
   const seedEmptyHistory = (id: string) => {
     if (!queryClient.getQueryData(['project-history', id])) {

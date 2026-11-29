@@ -12,6 +12,7 @@ Routes to two destinations:
 """
 
 import os
+import re
 import json
 import base64
 from langgraph.types import Command
@@ -56,10 +57,13 @@ def select_representative_screenshots(screenshots: list[dict], max_count: int = 
     # 1. Desktop baseline
     add_if_found(lambda name, s: name in ("initial_state", "default_state") or "desktop" in name.lower())
 
-    # 2. Mobile baseline (CRITICAL: guaranteed mobile perspective)
+    # 2. Mid-scroll capture (CRITICAL for verifying scroll-linked animations & below-the-fold sections)
+    add_if_found(lambda name, s: "scroll_mid" in name.lower() or "scroll" in name.lower())
+
+    # 3. Mobile baseline (CRITICAL: guaranteed mobile perspective)
     add_if_found(lambda name, s: "mobile" in name.lower() and "drawer" not in name.lower())
 
-    # 3. Mobile drawer / state transition / theme toggle / contract interaction
+    # 4. Mobile drawer / state transition / theme toggle / contract interaction
     add_if_found(lambda name, s: "drawer" in name.lower() or "theme" in name.lower() or "contract" in name.lower() or "collapse" in name.lower())
 
     # 4. Fill remaining slots with navigation or interaction screenshots
@@ -74,14 +78,19 @@ def select_representative_screenshots(screenshots: list[dict], max_count: int = 
     return selected
 
 
-def select_change_screenshots(screenshots: list[dict], max_count: int = 2) -> list[dict]:
+def select_change_screenshots(screenshots: list[dict], max_count: int = 3) -> list[dict]:
     """Shots of the screen the follow-up modified or inspected, not a random tour."""
     if not screenshots:
         return screenshots
-    # 1. Prefer contract interaction steps or targeted nav views if present
-    targeted = [s for s in screenshots if any(k in s.get("name", "").lower() for k in ("contract", "after_click", "nav_"))]
+    # 1. Prefer contract interaction steps, scroll captures, or targeted nav views if present
+    targeted = [
+        s for s in screenshots
+        if any(k in s.get("name", "").lower() for k in ("scroll_mid", "contract", "after_click", "nav_"))
+    ]
     if targeted:
-        return (targeted + [s for s in screenshots if s.get("name") == "initial_state"])[:max_count]
+        desktop = [s for s in screenshots if s.get("name") == "initial_state"]
+        pool = desktop + [s for s in targeted if s not in desktop]
+        return pool[:max_count]
     # 2. If no sub-page navigations or interactions happened (e.g. surgical logo/header fix on main view),
     # prioritize initial_state (desktop) and mobile_viewport
     desktop = [s for s in screenshots if s.get("name") in ("initial_state", "default_state")]
@@ -159,8 +168,69 @@ def _sync_blueprint_after_redesign(state: ForgeState) -> dict:
     return {"blueprint": updated_bp}
 
 
+def _build_code_manifest(files: dict[str, str], blueprint: dict) -> str:
+    """Fast, zero-LLM structural manifest of generated code so the critic can verify depth, interactivity, and motion beyond the first viewport fold."""
+    if not files:
+        return "No generated source files."
+
+    file_lines = []
+    total_lines = 0
+    total_chars = 0
+    state_hooks = 0
+    event_handlers = 0
+    uses_framer_motion = False
+    uses_scroll_motion = False
+    svg_count = 0
+    svg_path_count = 0
+    forgeui_leak = False
+
+    for path in sorted(files.keys()):
+        code = files.get(path)
+        if not isinstance(code, str):
+            continue
+        lines = code.count("\n") + 1
+        total_lines += lines
+        total_chars += len(code)
+        file_lines.append(f"  - {path} ({lines} lines, {len(code)} chars)")
+        state_hooks += len(re.findall(r"\buse(?:State|Reducer)\b", code))
+        event_handlers += len(re.findall(r"\bon(?:Click|Change|Submit|Toggle|KeyDown)\s*=", code))
+        if "framer-motion" in code:
+            uses_framer_motion = True
+        if any(k in code for k in ("useScroll", "useTransform", "whileInView")):
+            uses_scroll_motion = True
+        svg_count += len(re.findall(r"<svg\b", code, re.IGNORECASE))
+        svg_path_count += len(re.findall(r"<(?:path|circle|ellipse|polygon|rect|line)\b", code, re.IGNORECASE))
+        if re.search(r">\s*ForgeUI\s*<|[\"']ForgeUI[\"']", code):
+            forgeui_leak = True
+
+    bp_pages = blueprint.get("pages") or [] if isinstance(blueprint, dict) else []
+    bp_sections = blueprint.get("sections_spec") or [] if isinstance(blueprint, dict) else []
+    bp_metaphor = (blueprint.get("visual_metaphor") or "").strip() if isinstance(blueprint, dict) else ""
+
+    css_src = files.get("src/index.css") or ""
+    if ":root" in css_src and "--background" in css_src:
+        is_default_slate_indigo = ("--background: 248 250 252" in css_src and "--primary: 79 70 229" in css_src)
+        token_status = "sandbox defaults (slate/indigo)" if is_default_slate_indigo else "custom per-app tokens"
+    else:
+        token_status = "none defined"
+
+    summary = [
+        f"Files ({len(file_lines)} total, {total_lines} lines, {total_chars} chars):",
+        *file_lines[:15],
+        f"Design tokens (src/index.css): {token_status}.",
+        f"Interactivity signals: {state_hooks} state hook(s), {event_handlers} event handler(s).",
+        f"Motion & SVG signals: framer-motion={'yes' if uses_framer_motion else 'no'}, scroll/reveal_motion={'yes' if uses_scroll_motion else 'no'}, inline_svgs={svg_count} ({svg_path_count} vector primitives).",
+        f"Blueprint scope: layout_strategy={'set' if (isinstance(blueprint, dict) and blueprint.get('layout_strategy')) else 'none'}, pages={len(bp_pages)}, sections_spec={len(bp_sections)}, visual_metaphor={'set' if bp_metaphor else 'none'}.",
+    ]
+    if forgeui_leak:
+        summary.append("BRAND LEAK DETECTED: Forbidden string 'ForgeUI' appears in generated UI source!")
+    return "\n".join(summary)
+
+
 def visual_critic_node(state: ForgeState) -> Command:
-    hard_cap = max(3, getattr(settings, "max_repair_attempts", 3))
+    render_hard_cap = 3
+    # detect_loop stops when `attempt >= hard_cap` (1-indexed), so hard_cap=2 allows 1 visual repair pass
+    visual_hard_cap = 2
     soft_cap = 1
     current_repair_attempts = state.get("repair_attempts", 0)
     user_request = state.get("sanitized_request", "") or state.get("user_request", "")
@@ -168,6 +238,7 @@ def visual_critic_node(state: ForgeState) -> Command:
     bp_str = json.dumps(blueprint, indent=2)
     render_error = state.get("render_error")
     previous_critique = state.get("critique") or {}
+    hard_cap = render_hard_cap if render_error else visual_hard_cap
 
     print(f"[visual_critic] Evaluation iteration (repair_attempts={current_repair_attempts}, soft_cap={soft_cap}, hard_cap={hard_cap})")
 
@@ -269,11 +340,13 @@ def visual_critic_node(state: ForgeState) -> Command:
     screenshot_path = state.get("screenshot_path")
     attached_images = state.get("attached_images") or []
     image_intent = state.get("image_intent") or ""
-    is_redesign = image_intent == "design_reference"
+    is_redesign = bool(is_follow_up and image_intent == "design_reference")
+    is_greenfield_reference = bool(not is_follow_up and attached_images and image_intent == "design_reference")
     baseline_screenshot = state.get("baseline_screenshot")
     content_inventory = state.get("content_inventory")
     reference_visual_language = state.get("reference_visual_language")
     current_files = state.get("generated_files") or {}
+    code_manifest = _build_code_manifest(current_files, blueprint)
     missing_items = find_missing_items(content_inventory, current_files)
     inventory_text = format_inventory(content_inventory)
     missing_text = format_missing_items(missing_items)
@@ -318,7 +391,7 @@ def visual_critic_node(state: ForgeState) -> Command:
 
             # Build multimodal prompt with prioritized screenshots and full Project Blueprint
             palette_theme_str = reference_visual_language or blueprint.get("palette_theme") or "Bespoke Domain Theme"
-            review_context = f"Project Blueprint:\n{bp_str}"
+            review_context = f"Project Blueprint:\n{bp_str}\n\nCodebase Structural Manifest:\n{code_manifest}"
             if is_redesign:
                 review_context += (
                     f"\n\nFollow-Up Context (Reference-Driven Visual Redesign):\n"
@@ -326,6 +399,13 @@ def visual_critic_node(state: ForgeState) -> Command:
                     f"1. CONTENT INTEGRITY (BLOCKING): Every KPI card, chart, table, and section from [BEFORE] and the Content Inventory MUST still be present in [OUTPUT]. If charts, KPI cards, or tables were dropped or replaced with reference widgets (like calendars, schedules, courses, or reminders), REJECT immediately.\n"
                     f"2. VISUAL LANGUAGE ADOPTION: Did [OUTPUT] adopt the color scheme, surface lighting (light vs dark), card radii, and typography of [REFERENCE]?\n"
                     f"3. PRODUCT IDENTITY: The application MUST retain its own `app_name` ({blueprint.get('app_name')}) and domain metrics."
+                )
+            elif is_greenfield_reference:
+                review_context += (
+                    f"\n\nGreenfield Reference Context (Brand-New Project Inspired by Reference Image):\n"
+                    f"The user attached reference image(s) as domain content / starting inspiration and requested a richer, interactive, or reimagined experience.\n"
+                    f"1. FULFILLMENT & DEPTH (BLOCKING): Verify the output covers BOTH the real domain content from the image(s) AND the user's requested expansion, interactivity, and visual/motion direction. REJECT if the output is a bare, static, or minimal stub.\n"
+                    f"2. BRAND vs METAPHOR SEPARATION: Keep the company name/logo grounded in the product domain rather than lazily naming the brand after a requested animation motif."
                 )
             elif is_follow_up:
                 changed = ", ".join(affected) if affected else "the screen named in the request"
@@ -410,7 +490,14 @@ def visual_critic_node(state: ForgeState) -> Command:
             # 1. Attach user reference / bug report images
             if attached_images:
                 for i, img in enumerate(attached_images, 1):
-                    ref_label = "[REFERENCE] Target Visual Language Only (Palette, Surfaces, Radii, Typography — Do Not Copy Its Content)" if is_redesign else "[INPUT] User Bug / Defect Report Evidence"
+                    if is_redesign:
+                        ref_label = "[REFERENCE] Target Visual Language Only (Palette, Surfaces, Radii, Typography — Do Not Copy Its Content)"
+                    elif is_greenfield_reference:
+                        ref_label = "[INSPIRATION / DOMAIN SOURCE] Greenfield Reference Image (Extract Domain Content & Expand Per User Prompt)"
+                    elif image_intent == "vision_clone":
+                        ref_label = "[TARGET] Reference Screenshot for 1:1 Visual Replication"
+                    else:
+                        ref_label = "[INPUT] User Bug / Defect Report Evidence"
                     content_parts.append({
                         "type": "text",
                         "text": f"=== User Attached Image {i}: {img.get('filename', 'reference')} ({ref_label}) ==="
@@ -448,12 +535,13 @@ def visual_critic_node(state: ForgeState) -> Command:
                 b64_string = base64.b64encode(img_file.read()).decode("utf-8")
 
             palette_theme_str = blueprint.get("palette_theme") or "Bespoke Domain Theme"
+            single_context = f"Project Blueprint:\n{bp_str}\n\nCodebase Structural Manifest:\n{code_manifest}"
             single_content_parts = [
                 {
                     "type": "text",
                     "text": (
                         CRITIC_PROMPT
-                        .replace("{blueprint}", bp_str)
+                        .replace("{blueprint}", single_context)
                         .replace("{user_request}", user_request)
                         .replace("{palette_theme}", palette_theme_str)
                     )
@@ -461,7 +549,12 @@ def visual_critic_node(state: ForgeState) -> Command:
             ]
             if attached_images:
                 for i, img in enumerate(attached_images, 1):
-                    ref_label = "Target Design Reference (Style to Emulate)" if is_redesign else "Bug Report Evidence"
+                    if is_redesign:
+                        ref_label = "Target Design Reference (Visual Style Only)"
+                    elif is_greenfield_reference:
+                        ref_label = "Greenfield Reference Image (Domain Content & Inspiration)"
+                    else:
+                        ref_label = "User Attached Image"
                     single_content_parts.append({
                         "type": "text",
                         "text": f"=== [INPUT] User Attached Image {i}: {img.get('filename', 'reference')} ({ref_label}) ==="
@@ -488,54 +581,134 @@ def visual_critic_node(state: ForgeState) -> Command:
             palette_theme_str = blueprint.get("palette_theme") or "Bespoke Domain Theme"
             code_preview = state.get("react_code", "")[:6000]
             text_critic_prompt = (
-                f"You are the UI Critic for ForgeUI.\n"
+                f"You are the Principal UI Critic for ForgeUI.\n"
                 f"User's Latest Request: {user_request}\n\n"
                 f"Active Theme from Blueprint: {palette_theme_str}\n\n"
                 f"Blueprint:\n{bp_str}\n\n"
+                f"Codebase Structural Manifest:\n{code_manifest}\n\n"
                 f"Generated React Code:\n{code_preview}\n\n"
-                f"Evaluate whether the code satisfies the user's latest request and blueprint while strictly maintaining theme consistency ({palette_theme_str}). If the active theme is dark, the code MUST use dark backgrounds and NOT flip to light mode unless requested. If it passes, approve it. Otherwise provide repair instructions."
+                f"Score completeness, visual craft, and interactivity/motion honestly (1-10) and list any missing_requirements. "
+                f"REJECT if half-baked, stubbed, missing requested features/motion, or violating theme consistency ({palette_theme_str})."
             )
             evaluation = critic_model.invoke(text_critic_prompt)
         except Exception as text_err:
             print(f"Text critique failed: {text_err}, defaulting to approved.")
             evaluation = CriticEvaluation(is_approved=True, issues=[], repair_instructions="")
 
-    # ── Advisory DOM Telemetry (Non-Blocking) ──
-    # If the app mounted cleanly, record minor visual issues as advisory notes for the user,
-    # rather than scrapping the working prototype.
-    if evaluation and evaluation.is_approved and visual_evidence and isinstance(visual_evidence, dict):
-        advisory_notes = []
-        for report in visual_evidence.get("dom_reports", []):
-            broken = report.get("broken_images", [])
-            if broken:
-                advisory_notes.append(f"Image assets failed to load: {len(broken)} items")
-            wraps = report.get("awkward_nav_wraps", [])
-            if wraps:
-                advisory_notes.append("Nav links wrap across multiple lines")
-            if "mobile" in report.get("state", "").lower() and report.get("has_horizontal_page_overflow"):
-                advisory_notes.append("Mobile layout has horizontal page overflow")
+    # ── Deterministic Quality Floor & Objective DOM Telemetry Gate ──
+    # Prevent rubber-stamping half-baked UIs, broken assets, overflow, or runtime console errors
+    # while still respecting hard_cap / loop_detector so repairs never loop indefinitely.
+    if evaluation:
+        blocking_issues: list[str] = []
+        blocking_repairs: list[str] = []
 
-        if advisory_notes:
-            print(f"[visual_critic] App mounted cleanly. Logging non-blocking advisory notes: {advisory_notes}")
-            evaluation.issues.extend(advisory_notes)
+        # 1. Enforce structured rubric floor (completeness / craft / interactivity / missing requirements)
+        missing_reqs = [m for m in (getattr(evaluation, "missing_requirements", None) or []) if str(m).strip()]
+        comp_score = getattr(evaluation, "completeness_score", 8)
+        craft_score = getattr(evaluation, "visual_craft_score", 8)
+        motion_score = getattr(evaluation, "interactivity_and_motion_score", 8)
 
-    # ── Decision: approve, retry, or stop ────────────────────────
-    # Surface broken brand logo DOM errors (e.g. HTTP 404 / naturalWidth == 0 on logo <img>) if detected by Playwright
-    if evaluation and visual_evidence and isinstance(visual_evidence, dict):
-        broken_logo_issues = []
-        for report in visual_evidence.get("dom_reports", []):
-            for bl in report.get("broken_logos", []):
-                issue_text = bl.get("issue") if isinstance(bl, dict) else str(bl)
-                broken_logo_issues.append(f"Broken brand logo image element: {issue_text}")
-        if broken_logo_issues:
-            bp_logo = blueprint.get("logo_url") or ""
+        if missing_reqs:
+            blocking_issues.extend([f"Missing requirement: {m}" for m in missing_reqs])
+            blocking_repairs.append("Implement all missing requirements completely: " + "; ".join(missing_reqs))
+        if comp_score < 7:
+            blocking_issues.append(f"Completeness score below bar ({comp_score}/10): UI appears incomplete or stubbed.")
+            blocking_repairs.append("Expand sparse/stub sections with complete domain content and working UI matching the blueprint and user request.")
+        if craft_score < 7:
+            blocking_issues.append(f"Visual craft score below bar ({craft_score}/10): layout, contrast, or spacing needs polish.")
+            blocking_repairs.append("Fix layout alignment, visual hierarchy, color contrast, and responsive spacing across desktop and mobile viewports.")
+        if motion_score < 7:
+            blocking_issues.append(f"Interactivity/motion score below bar ({motion_score}/10): controls or requested animations are under-implemented.")
+            blocking_repairs.append("Wire interactive states/handlers and implement requested framer-motion transitions or custom SVG visuals.")
+
+        # 2. Check forbidden 'ForgeUI' brand leak in generated UI
+        if "BRAND LEAK DETECTED" in code_manifest:
+            app_name = blueprint.get("app_name") or "the product"
+            blocking_issues.append("Brand leak: internal platform name 'ForgeUI' appears in generated UI.")
+            blocking_repairs.append(f"Replace every occurrence of 'ForgeUI' in visible UI text/titles with '{app_name}'.")
+
+        # 3. Objective DOM & runtime telemetry checks
+        advisory_notes: list[str] = []
+        if visual_evidence and isinstance(visual_evidence, dict):
+            console_errs = [
+                str(err) for err in (visual_evidence.get("console_errors") or [])
+                if any(tok in str(err) for tok in ("TypeError", "ReferenceError", "SyntaxError", "Uncaught", "RangeError"))
+            ]
+            if console_errs:
+                blocking_issues.append(f"Runtime console error(s): {console_errs[0][:180]}")
+                blocking_repairs.append(f"Fix runtime console error in source code: {console_errs[0][:220]}")
+
+            for report in visual_evidence.get("dom_reports", []):
+                for bl in report.get("broken_logos", []):
+                    issue_text = bl.get("issue") if isinstance(bl, dict) else str(bl)
+                    bp_logo = blueprint.get("logo_url") or ""
+                    blocking_issues.append(f"Broken brand logo image element: {issue_text}")
+                    blocking_repairs.append(
+                        f"Fix broken brand logo image ({issue_text}). Use verified logo URL \"{bp_logo}\" with an onError fallback or monogram badge."
+                    )
+
+                broken = report.get("broken_images", [])
+                if broken:
+                    if current_repair_attempts < 2:
+                        blocking_issues.append(f"Broken image assets ({len(broken)} failed to load)")
+                        blocking_repairs.append("Replace broken <img> sources with verified URLs, inline SVG illustrations, or styled monogram fallbacks with onError handlers.")
+                    else:
+                        advisory_notes.append(f"Image assets failed to load: {len(broken)} items")
+
+                if "mobile" in report.get("state", "").lower() and report.get("has_horizontal_page_overflow"):
+                    if current_repair_attempts < 2:
+                        blocking_issues.append("Mobile viewport (375px) has horizontal page overflow")
+                        blocking_repairs.append("Use overflow-x-clip on root/sections and fix wide fixed-width elements or grids so 375px mobile has zero horizontal overflow.")
+                    else:
+                        advisory_notes.append("Mobile layout has horizontal page overflow")
+
+                # Deterministic pixel-sampled WCAG contrast audit gate ($0 extra LLM cost)
+                contrast_audit = report.get("contrast_audit") or {}
+                contrast_failures = [
+                    f for f in (contrast_audit.get("failures") or [])
+                    if isinstance(f, dict) and f.get("severe")
+                ]
+                if contrast_failures:
+                    view_label = report.get("state", "viewport")
+                    top_fails = contrast_failures[:4]
+                    summary_items = [
+                        f"<{f.get('tag')}> \"{f.get('text', '')[:40]}\" has {f.get('ratio')}:1 contrast (needs >={f.get('required')}:1; text {f.get('fg')} over rendered bg {f.get('bg')})"
+                        for f in top_fails
+                    ]
+                    blocking_issues.append(
+                        f"WCAG Contrast Failure ({view_label}, {len(contrast_failures)} element(s)): " + "; ".join(summary_items)
+                    )
+                    blocking_repairs.append(
+                        f"CRITICAL VISIBILITY FIX ({view_label}): Fix low-contrast text measured directly from rendered pixels — "
+                        + "; ".join(summary_items)
+                        + ". Ensure dark text sits ONLY on light surfaces (e.g. pale backgrounds or high-opacity light cards), and light/white text sits ONLY on dark surfaces so every text element achieves >=4.5:1 WCAG contrast."
+                    )
+
+                wraps = report.get("awkward_nav_wraps", [])
+                if wraps:
+                    advisory_notes.append("Nav links wrap across multiple lines")
+
+        if blocking_issues:
+            print(
+                f"[visual_critic] Quality gate rejected output "
+                f"(scores: completeness={comp_score}, craft={craft_score}, motion={motion_score}, "
+                f"blocking={len(blocking_issues)}): {blocking_issues[:3]}"
+            )
             evaluation.is_approved = False
-            evaluation.issues = broken_logo_issues + [i for i in evaluation.issues if i not in broken_logo_issues]
-            if not evaluation.repair_instructions:
+            existing_set = set(evaluation.issues)
+            evaluation.issues = [i for i in blocking_issues if i not in existing_set] + list(evaluation.issues)
+            extra_repairs = "\n".join(r for r in blocking_repairs if r not in (evaluation.repair_instructions or ""))
+            if extra_repairs:
                 evaluation.repair_instructions = (
-                    f"Fix broken brand logo image ({broken_logo_issues[0]}). "
-                    f"Use the verified logo URL \"{bp_logo}\" with an onError fallback or clean monogram badge."
+                    f"{evaluation.repair_instructions}\n{extra_repairs}".strip()
+                    if evaluation.repair_instructions
+                    else extra_repairs
                 )
+        elif evaluation.is_approved and advisory_notes:
+            print(f"[visual_critic] App passed quality gate (scores: {comp_score}/{craft_score}/{motion_score}). Advisory notes: {advisory_notes}")
+            evaluation.issues.extend(advisory_notes)
+        elif evaluation.is_approved:
+            print(f"[visual_critic] Approved (scores: completeness={comp_score}, craft={craft_score}, motion={motion_score}).")
 
     if evaluation and evaluation.is_approved:
         return Command(

@@ -65,10 +65,14 @@ export const useGenerationStore = create<GenerationStoreState>((set, get) => ({
   startRun: (projectId: string, initialTurn: ChatTurn) => set((state) => {
     const prevRun = state.runs[projectId];
     const prevLiveTurn = prevRun?.liveTurn;
-    const existingCompleted = prevRun?.completedTurns || [];
+    const existingCompleted = (prevRun?.completedTurns || []).filter((t) => t.id !== initialTurn.id);
 
-    // Archive previous liveTurn so it is never lost when a new turn starts
-    const updatedCompleted = prevLiveTurn
+    // Archive previous liveTurn ONLY when starting a distinct new turn (never re-archive a retried/failed turn)
+    const shouldArchivePrev =
+      prevLiveTurn &&
+      prevLiveTurn.id !== initialTurn.id &&
+      !prevLiveTurn.id.startsWith('turn-reattach-');
+    const updatedCompleted = shouldArchivePrev
       ? [...existingCompleted.filter((t) => t.id !== prevLiveTurn.id), prevLiveTurn]
       : existingCompleted;
 
@@ -78,8 +82,9 @@ export const useGenerationStore = create<GenerationStoreState>((set, get) => ({
         [projectId]: {
           isGenerating: true,
           events: [],
-          liveTurn: initialTurn,
+          liveTurn: { ...initialTurn, error: undefined },
           completedTurns: updatedCompleted,
+          projectTitle: prevRun?.projectTitle || null,
           reactCode: prevRun?.reactCode || null,
           generatedFiles: prevRun?.generatedFiles || null,
           generatedDependencies: prevRun?.generatedDependencies || null,
@@ -112,11 +117,29 @@ export const useGenerationStore = create<GenerationStoreState>((set, get) => ({
   appendStepEvent: (projectId: string, event: GraphUpdateEvent) => set((state) => {
     const current = state.runs[projectId] || { ...DEFAULT_RUN, isGenerating: true };
     const updatedEvents = [...current.events, event];
-    const updatedTurn = current.liveTurn ? {
-      ...current.liveTurn,
+    const baseTurn: ChatTurn = current.liveTurn || {
+      id: `turn-reattach-${projectId}`,
+      userPrompt: 'UI Generation Request',
+      steps: [],
+      suggestions: [],
+      status: 'working',
+    };
+    // Deduplicate replayed steps on reconnect, update in-flight 'working' step in-place, and replace with 'completed'
+    const existingSteps = baseTurn.steps || [];
+    const filteredSteps = existingSteps.filter(
+      (s) =>
+        !(s.node === event.node && s.message === event.message && s.status === event.status) &&
+        !(
+          s.node === event.node &&
+          s.status === 'working' &&
+          (event.status === 'working' || event.status === 'completed' || event.status === 'warning')
+        )
+    );
+    const updatedTurn: ChatTurn = {
+      ...baseTurn,
       status: 'working' as const,
-      steps: [...current.liveTurn.steps, event],
-    } : null;
+      steps: [...filteredSteps, event],
+    };
 
     return {
       runs: {
@@ -241,10 +264,12 @@ export const useGenerationStore = create<GenerationStoreState>((set, get) => ({
       suggestions: suggestions && suggestions.length > 0 ? suggestions : current.liveTurn.suggestions,
     } : null;
 
+    const isSyntheticReattach = Boolean(current.liveTurn?.id.startsWith('turn-reattach-'));
     const existingCompleted = current.completedTurns || [];
-    const updatedCompleted = completedTurn
-      ? [...existingCompleted.filter((t) => t.id !== completedTurn.id), completedTurn]
-      : existingCompleted;
+    const updatedCompleted =
+      completedTurn && !isSyntheticReattach
+        ? [...existingCompleted.filter((t) => t.id !== completedTurn.id), completedTurn]
+        : existingCompleted;
 
     return {
       runs: {
@@ -265,6 +290,11 @@ export const useGenerationStore = create<GenerationStoreState>((set, get) => ({
     const current = state.runs[projectId];
     if (!current) return state;
 
+    // Never downgrade a run that already completed cleanly (e.g. chunked SSE socket close after `summary`/`done`)
+    if (!current.isGenerating && (current.liveTurn?.status === 'completed' || current.liveTurn?.status === 'stopped')) {
+      return state;
+    }
+
     const failedTurn: ChatTurn | null = current.liveTurn ? {
       ...current.liveTurn,
       status: 'error',
@@ -274,10 +304,12 @@ export const useGenerationStore = create<GenerationStoreState>((set, get) => ({
       steps: [...current.liveTurn.steps, { node: 'error', status: 'error', message: errorMessage }],
     } : null;
 
+    const isSyntheticReattach = Boolean(current.liveTurn?.id.startsWith('turn-reattach-'));
     const existingCompleted = current.completedTurns || [];
-    const updatedCompleted = failedTurn
-      ? [...existingCompleted.filter((t) => t.id !== failedTurn.id), failedTurn]
-      : existingCompleted;
+    const updatedCompleted =
+      failedTurn && !isSyntheticReattach
+        ? [...existingCompleted.filter((t) => t.id !== failedTurn.id), failedTurn]
+        : existingCompleted;
 
     return {
       runs: {

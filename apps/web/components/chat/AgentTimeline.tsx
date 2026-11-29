@@ -6,7 +6,7 @@ import { useQueries } from '@tanstack/react-query';
 import { GraphUpdateEvent, ChatTurn } from '@/lib/types';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Button } from '@/components/ui/button';
-import { FileText, Loader2, AlertCircle, User, CheckCircle2 } from 'lucide-react';
+import { FileText, Loader2, AlertCircle, User, CheckCircle2, RotateCcw } from 'lucide-react';
 import { isImageFile } from '@/hooks/useImagePaste';
 import { ImagePreviewModal } from '@/components/ui/image-preview-modal';
 import { getFileUrl } from '@/lib/api';
@@ -28,7 +28,7 @@ interface AgentTimelineProps {
   isLoading?: boolean;
   error?: string | null;
   onSelectSuggestion?: (prompt: string) => void;
-  onRetryTurn?: (turnId: string, prompt: string) => void;
+  onRetryTurn?: (turnId: string, prompt: string, attachedFiles?: string[]) => void;
   onAnswerClarification?: (answer: string, action?: 'answer' | 'skip', category?: string, payload?: Record<string, any>) => Promise<void> | void;
   onStop?: () => void;
   activeTurnId?: string | null;
@@ -206,7 +206,16 @@ export default function AgentTimeline({
               msgLower.startsWith('generation failed') ||
               msgLower.includes('consuming input failed') ||
               msgLower.includes('server closed the connection'));
-          const rawErrorText = turn.error || (isTurnFailed && turn.assistantMessage ? turn.assistantMessage : null);
+          const msgLooksLikeError =
+            msgLower.startsWith('generation failed') ||
+            msgLower.includes('consuming input failed') ||
+            msgLower.includes('server closed the connection') ||
+            msgLower.includes('rate limit');
+          const rawErrorText =
+            turn.error ||
+            (isTurnFailed && msgLooksLikeError && turn.assistantMessage
+              ? turn.assistantMessage
+              : 'Generation was interrupted. Please retry.');
 
           // Filter out guardrail, user, summary, status, blocked, clarify from stepper steps
           const steps = (turn.steps || []).filter(
@@ -282,7 +291,7 @@ export default function AgentTimeline({
                 <GenerationFailureCard
                   userPrompt={turn.userPrompt}
                   errorText={rawErrorText}
-                  onRetry={(prompt) => (onRetryTurn ? onRetryTurn(turn.id, prompt) : onSelectSuggestion?.(prompt))}
+                  onRetry={(prompt) => (onRetryTurn ? onRetryTurn(turn.id, prompt, turn.attachedFiles) : onSelectSuggestion?.(prompt))}
                   isGenerating={isGenerating}
                 />
               ) : (
@@ -368,6 +377,34 @@ export default function AgentTimeline({
                         />
                       )}
 
+
+                      {/* Retry button for stopped runs */}
+                      {turn.status === 'stopped' && !isTurnGenerating && (
+                        <div className="mt-3.5 pt-3 border-t border-white/[0.06] flex items-center justify-between gap-3">
+                          <span className="text-xs text-neutral-400">
+                            Want to continue building this prompt?
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={isGenerating}
+                            onClick={() => {
+                              const retryPrompt = turn.answeredClarification
+                                ? `${turn.userPrompt}\n\nSelected direction: ${turn.answeredClarification}`
+                                : turn.userPrompt;
+                              if (onRetryTurn) {
+                                onRetryTurn(turn.id, retryPrompt, turn.attachedFiles);
+                              } else {
+                                onSelectSuggestion?.(retryPrompt);
+                              }
+                            }}
+                            className="h-7.5 px-3 rounded-lg text-xs font-medium bg-theme-gradient text-white border border-white/15 shadow-sm hover:opacity-95 transition-all cursor-pointer gap-1.5 shrink-0"
+                          >
+                            <RotateCcw size={13} />
+                            <span>Retry</span>
+                          </Button>
+                        </div>
+                      )}
 
                       {/* Part C: Suggested Refinements (ONLY shown if NOT failed and suggestions exist) */}
                       <SuggestedRefinements

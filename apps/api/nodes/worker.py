@@ -33,24 +33,22 @@ def worker_node(state: WorkerState, runtime: Runtime[ProjectContext]):
             "Use the provided tools to inspect relevant documents.\n"
         )
 
+    # Note: planner_node already extracts visual context from attached images into task descriptions,
+    # and synthesize_node / codegen inspect images directly — keeping parallel workers lightweight avoids
+    # redundant 3x multimodal vision fan-out bottlenecks and free-tier rate limits.
+    text_prompt = (
+        f"PROJECT REQUEST:\n{state['user_request']}\n\n"
+        f"YOUR ASSIGNED TASK:\n"
+        f"Title: {task['title']}\n"
+        f"Description: {task['description']}\n\n"
+        f"{doc_instruction}\n"
+        f"Work only on your assigned responsibility.\n"
+        f"Return concrete, domain-specific findings useful to the synthesizer."
+    )
+
     try:
         result = agent.invoke(
-            {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": (
-                            f"PROJECT REQUEST:\n{state['user_request']}\n\n"
-                            f"YOUR ASSIGNED TASK:\n"
-                            f"Title: {task['title']}\n"
-                            f"Description: {task['description']}\n\n"
-                            f"{doc_instruction}\n"
-                            f"Work only on your assigned responsibility.\n"
-                            f"Return findings useful to the synthesizer."
-                        ),
-                    }
-                ]
-            },
+            {"messages": [{"role": "user", "content": text_prompt}]},
             context=ctx,
         )
         output = result.get("structured_response")

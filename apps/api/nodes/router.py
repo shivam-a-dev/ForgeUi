@@ -15,10 +15,11 @@ The single traffic controller of the generation pipeline:
 import json
 from langgraph.types import Command
 from langchain_core.messages import HumanMessage, SystemMessage
-from models import critic_vision_model, fast_model
-from prompts import CHANGE_ANALYZER_PROMPT, SCOPE_CLASSIFIER_PROMPT
+from models import fast_model, reasoning_model
+from prompts import CHANGE_ANALYZER_PROMPT, SCOPE_CLASSIFIER_PROMPT, SCREENSHOT_INTENT_PROMPT
 from services.content_inventory import extract_content_inventory
 from services.version_history import get_version, summarize_version_history
+from utils.theme_utils import uses_design_tokens, wants_theme_toggle
 from schemas import (
     ChangeAnalysis,
     ChangeImpact,
@@ -28,11 +29,13 @@ from schemas import (
     PreservationContract,
     ProjectBlueprint,
     ScopeDecision,
+    ScreenshotIntentClassification,
 )
 
 change_analyzer_model = fast_model.with_structured_output(ChangeAnalysis)
-multimodal_change_analyzer = critic_vision_model.with_structured_output(ChangeAnalysis)
+multimodal_change_analyzer = reasoning_model.with_structured_output(ChangeAnalysis)
 classifier_model = fast_model.with_structured_output(ScopeDecision)
+greenfield_image_classifier = reasoning_model.with_structured_output(ScreenshotIntentClassification)
 
 
 def router_node(state: ForgeState) -> Command:
@@ -43,29 +46,60 @@ def router_node(state: ForgeState) -> Command:
     has_existing = bool(existing_bp or existing_code or existing_files)
     attached_images = state.get("attached_images") or []
 
-    # ── 1. Greenfield Vision-to-Code (No existing project + screenshots attached) ──
+    # ── 1. Greenfield Image Request: Classify literal clone vs creative expansion ──
+    greenfield_image_intent = None
+    greenfield_image_reasoning = None
     if not has_existing and len(attached_images) > 0:
-        print(f"[router_node] Greenfield Vision-to-Code request ({len(attached_images)} images). Routing to generate_code.")
-        blueprint_data = ProjectBlueprint(
-            product_summary=f"Multimodal Vision-to-Code replication of {len(attached_images)} reference UI image(s): {req}",
-            target_users=[],
-            pages=["Main View"],
-            core_features=[req],
-            design_direction=["Faithful replication of reference UI screenshot with user customizations"],
-            technical_notes=["Multimodal Vision-to-Code generation"],
-            unresolved_questions=[],
-        ).model_dump()
+        try:
+            intent_prompt = (
+                f"This is a BRAND NEW project with no existing code yet.\n"
+                f"User Request: {req}\n\n"
+                f"Classify whether the user wants:\n"
+                f"- 'vision_clone': a faithful 1:1 recreation/clone of the exact screenshot UI as-is, OR\n"
+                f"- 'design_reference': to expand, reimagine, animate, restyle, or build a rich interactive product experience inspired by / based on the content in the image."
+            )
+            content_parts = [{"type": "text", "text": intent_prompt}]
+            for img in attached_images:
+                content_parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{img.get('mime_type', 'image/png')};base64,{img['b64']}"}
+                })
+            classification: ScreenshotIntentClassification = greenfield_image_classifier.invoke([
+                SystemMessage(content=SCREENSHOT_INTENT_PROMPT),
+                HumanMessage(content=content_parts),
+            ])
+            greenfield_image_intent = "vision_clone" if classification.intent == "vision_clone" else "design_reference"
+            greenfield_image_reasoning = classification.reasoning
+        except Exception as e:
+            print(f"[router_node] Greenfield image intent classification fallback: {e}")
+            # Default to planning-driven design_reference when a substantive prompt accompanies the image
+            greenfield_image_intent = "design_reference" if len(req.strip()) > 35 else "vision_clone"
+            greenfield_image_reasoning = "Fallback classification based on prompt specificity."
 
-        return Command(
-            goto="generate_code",
-            update={
-                "scope": "vision_replicate",
-                "blueprint": blueprint_data,
-                "image_intent": "vision_clone",
-                "image_intent_reasoning": "Greenfield project created from reference screenshot(s).",
-                "status": "code_generated",
-            },
-        )
+        print(f"[router_node] Greenfield image intent: '{greenfield_image_intent}' ({greenfield_image_reasoning})")
+
+        if greenfield_image_intent == "vision_clone":
+            print(f"[router_node] Greenfield Vision-to-Code clone ({len(attached_images)} images). Routing to generate_code.")
+            blueprint_data = ProjectBlueprint(
+                product_summary=f"Multimodal Vision-to-Code replication of {len(attached_images)} reference UI image(s): {req}",
+                target_users=[],
+                pages=["Main View"],
+                core_features=[req],
+                design_direction=["Faithful replication of reference UI screenshot with user customizations"],
+                technical_notes=["Multimodal Vision-to-Code generation"],
+                unresolved_questions=[],
+            ).model_dump()
+
+            return Command(
+                goto="generate_code",
+                update={
+                    "scope": "vision_replicate",
+                    "blueprint": blueprint_data,
+                    "image_intent": "vision_clone",
+                    "image_intent_reasoning": greenfield_image_reasoning,
+                    "status": "code_generated",
+                },
+            )
 
     # ── 2. Follow-Up Revisions on Existing Projects (Unified Multimodal Semantic Analysis) ──
     if has_existing:
@@ -170,9 +204,15 @@ def router_node(state: ForgeState) -> Command:
 
         image_intent = analysis.image_intent
         image_intent_reasoning = analysis.image_intent_reasoning
+        has_url_ref = any(isinstance(img, dict) and img.get("is_url_reference") for img in attached_images)
         if attached_images and not image_intent:
-            image_intent = "design_reference" if analysis.request.affects_theme else "bug_report"
-        reference_visual_language = analysis.reference_visual_language if image_intent == "design_reference" else None
+            image_intent = "design_reference" if (analysis.request.affects_theme or has_url_ref) else "bug_report"
+        pre_extracted_ref_lang = state.get("reference_visual_language")
+        if image_intent == "design_reference":
+            combined_ref = [p for p in (pre_extracted_ref_lang, analysis.reference_visual_language) if p]
+            reference_visual_language = "\n\n".join(combined_ref) if combined_ref else None
+        else:
+            reference_visual_language = None
 
         # ── Version-aware restore: bring back real code from an earlier version instead of re-inventing it ──
         restore_version = None
@@ -252,19 +292,32 @@ def router_node(state: ForgeState) -> Command:
 
         if image_intent == "design_reference":
             all_ui_files = [f for f in existing_files.keys() if f.endswith((".tsx", ".jsx"))] or ["src/App.tsx"]
+            if "src/index.css" not in all_ui_files:
+                all_ui_files.append("src/index.css")
             scope_decision.scope = "patch"
             scope_decision.affected_files = all_ui_files
             if analysis.contract:
                 analysis.contract.allowed_to_modify = all_ui_files
                 analysis.contract.preserve = [f for f in existing_files.keys() if f not in all_ui_files]
         elif is_theme_req:
-            theme_targets = list(scope_decision.affected_files or ["src/App.tsx"])
-            for cand in ["src/App.tsx", "src/components/Navbar.tsx", "src/components/Header.tsx", "src/components/Sidebar.tsx"]:
-                if cand in existing_files and cand not in theme_targets:
-                    theme_targets.append(cand)
-            scope_decision.affected_files = theme_targets
-            if analysis.contract:
-                analysis.contract.allowed_to_modify = list(set(analysis.contract.allowed_to_modify + theme_targets))
+            if uses_design_tokens(existing_files) and not wants_theme_toggle(req):
+                theme_targets = ["src/index.css"]
+                scope_decision.scope = "patch"
+                scope_decision.affected_files = theme_targets
+                if analysis.contract:
+                    analysis.contract.allowed_to_modify = theme_targets
+                    analysis.contract.preserve = [f for f in existing_files.keys() if f != "src/index.css"]
+            else:
+                theme_targets = list(scope_decision.affected_files or ["src/App.tsx"])
+                if "src/index.css" not in theme_targets:
+                    theme_targets.append("src/index.css")
+                for cand in ["src/App.tsx", "src/components/Navbar.tsx", "src/components/Header.tsx", "src/components/Sidebar.tsx"]:
+                    if cand in existing_files and cand not in theme_targets:
+                        theme_targets.append(cand)
+                scope_decision.affected_files = theme_targets
+                if analysis.contract:
+                    analysis.contract.allowed_to_modify = list(set(analysis.contract.allowed_to_modify + theme_targets))
+                    analysis.contract.preserve = [f for f in analysis.contract.preserve if f != "src/index.css"]
 
         # Restoring lost content into the current design: every UI file (current + restore source) is eligible
         if restore_version and restore_mode == "content_into_current_design":
@@ -363,6 +416,8 @@ def router_node(state: ForgeState) -> Command:
                 "scope": "scaffold",
                 "blueprint": blueprint_data,
                 "should_create_logo": True,
+                "image_intent": greenfield_image_intent,
+                "image_intent_reasoning": greenfield_image_reasoning,
                 "status": "working",
             },
         )
@@ -373,6 +428,8 @@ def router_node(state: ForgeState) -> Command:
         goto="planner",
         update={
             "scope": "scaffold",
+            "image_intent": greenfield_image_intent,
+            "image_intent_reasoning": greenfield_image_reasoning,
             "status": "planning",
         },
     )

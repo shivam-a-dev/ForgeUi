@@ -26,7 +26,7 @@ export function useProjects(initialProjects?: Project[] | null) {
 
   const { data } = query;
   React.useEffect(() => {
-    if (data && data.length > 0) {
+    if (data) {
       setStoreProjects(data);
     }
   }, [data, setStoreProjects]);
@@ -45,6 +45,12 @@ export function useCreateProjectMutation() {
     mutationFn: createProject,
     onSuccess: (newProject) => {
       addProject(newProject);
+      queryClient.setQueryData<Project[]>(projectKeys.all, (old) => {
+        if (!old) return [newProject];
+        const newId = newProject.project_id || newProject.id;
+        if (old.some((p) => (p.project_id || p.id) === newId)) return old;
+        return [newProject, ...old];
+      });
       queryClient.invalidateQueries({ queryKey: projectKeys.all });
     },
   });
@@ -52,7 +58,7 @@ export function useCreateProjectMutation() {
 
 /**
  * Mutation hook to rename a project
- * Handles API call, store update, and automatic query cache invalidation (no manual mapping)
+ * Handles API call, store update, and immediate + background query cache sync
  */
 export function useRenameProjectMutation() {
   const queryClient = useQueryClient();
@@ -63,6 +69,11 @@ export function useRenameProjectMutation() {
       renameProject(projectId, title),
     onSuccess: (_, { projectId, title }) => {
       updateProjectTitle(projectId, title);
+      queryClient.setQueryData<Project[]>(projectKeys.all, (old) =>
+        old
+          ? old.map((p) => ((p.project_id || p.id) === projectId ? { ...p, title } : p))
+          : old
+      );
       queryClient.invalidateQueries({ queryKey: projectKeys.all });
     },
   });
@@ -70,7 +81,7 @@ export function useRenameProjectMutation() {
 
 /**
  * Mutation hook to delete a project
- * Handles API call, store update, query cache invalidation, and history cache removal
+ * Handles API call, store update, immediate cache pruning (preventing delete flicker), and history removal
  */
 export function useDeleteProjectMutation() {
   const queryClient = useQueryClient();
@@ -80,6 +91,9 @@ export function useDeleteProjectMutation() {
     mutationFn: (projectId: string) => deleteProject(projectId),
     onSuccess: (_, projectId) => {
       removeProject(projectId);
+      queryClient.setQueryData<Project[]>(projectKeys.all, (old) =>
+        old ? old.filter((p) => (p.project_id || p.id) !== projectId) : old
+      );
       queryClient.invalidateQueries({ queryKey: projectKeys.all });
       queryClient.removeQueries({ queryKey: ['project-history', projectId] });
     },

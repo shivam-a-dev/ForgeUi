@@ -379,6 +379,251 @@ class BrowserAgent:
         self.screenshots.append(entry)
         return entry
 
+    def scroll_page(self, percent: float = 45.0, wait_ms: int = 550) -> dict:
+        """Scroll the rendered app window to `percent`% of scrollable height and return scroll telemetry."""
+        target = self.get_target_frame()
+        clamped = max(0.0, min(100.0, float(percent)))
+        self.current_action = f"Scrolling to {int(clamped)}%"
+        try:
+            info = target.evaluate(
+                """(pct) => {
+                    const doc = document.documentElement;
+                    const maxScroll = Math.max(0, (doc.scrollHeight || 0) - (window.innerHeight || 0));
+                    const targetY = Math.round((maxScroll * pct) / 100);
+                    window.scrollTo({ top: targetY, behavior: 'instant' });
+                    return {
+                        scrollY: Math.round(window.scrollY || doc.scrollTop || 0),
+                        maxScroll: Math.round(maxScroll),
+                        viewportHeight: window.innerHeight || 0,
+                        scrollHeight: doc.scrollHeight || 0,
+                    };
+                }""",
+                clamped,
+            )
+            if wait_ms > 0:
+                self.page.wait_for_timeout(wait_ms)
+            # Re-read actual scrollY after settle
+            settled_y = target.evaluate("() => Math.round(window.scrollY || document.documentElement.scrollTop || 0)")
+            info["scrollY"] = settled_y
+            info["percent"] = clamped
+            return info
+        except Exception as e:
+            return {"error": str(e), "scrollY": 0, "maxScroll": 0, "percent": clamped}
+
+    def audit_pixel_contrast(self, screenshot_b64: str) -> dict:
+        """
+        Deterministic pixel-sampling WCAG 2.1 contrast audit.
+        Samples actual rendered pixels from the captured PNG behind every visible heading,
+        paragraph, link, and button (accurately capturing CSS gradients, fixed backdrop layers,
+        and glassmorphic overlays where computed backgroundColor is transparent).
+        """
+        if not screenshot_b64:
+            return {"checked_count": 0, "severe_count": 0, "failures": []}
+        try:
+            target = self.get_target_frame()
+            offset_x = 0.0
+            offset_y = 0.0
+            if target != self.page.main_frame:
+                try:
+                    fe = target.frame_element()
+                    box = fe.bounding_box() if fe else None
+                    if box:
+                        offset_x = float(box.get("x", 0.0))
+                        offset_y = float(box.get("y", 0.0))
+                except Exception:
+                    pass
+
+            # 1. Collect visible text elements & computed text colors inside the rendered frame
+            candidates = target.evaluate(
+                """() => {
+                    const vh = window.innerHeight || 800;
+                    const vw = window.innerWidth || 1280;
+                    const selectors = 'h1, h2, h3, h4, p, button, a, li, label';
+                    const out = [];
+                    const seen = new Set();
+                    for (const el of document.querySelectorAll(selectors)) {
+                        if (out.length >= 45) break;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden') continue;
+                        const opacity = parseFloat(style.opacity || '1');
+                        if (opacity < 0.25) continue;
+
+                        // Skip gradient-clipped transparent text (`bg-clip-text text-transparent`)
+                        const bgClip = (style.webkitBackgroundClip || style.backgroundClip || '').toLowerCase();
+                        const colorMatch = (style.color || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+                        if (!colorMatch) continue;
+                        const fgA = colorMatch[4] !== undefined ? parseFloat(colorMatch[4]) : 1.0;
+                        if (fgA < 0.25 || (bgClip === 'text' && fgA < 0.5)) continue;
+
+                        const rawText = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                        if (!rawText || rawText.length < 2) continue;
+                        const dedupeKey = el.tagName + ':' + rawText.slice(0, 40);
+                        if (seen.has(dedupeKey)) continue;
+
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width < 16 || rect.height < 10) continue;
+                        if (rect.bottom < 8 || rect.top > vh - 8 || rect.right < 8 || rect.left > vw - 8) continue;
+
+                        // Skip elements occluded by a fixed/sticky header or overlay at their center
+                        const midX = Math.max(0, Math.min(vw - 1, rect.left + rect.width / 2));
+                        const midY = Math.max(0, Math.min(vh - 1, rect.top + rect.height / 2));
+                        const topEl = document.elementFromPoint(midX, midY);
+                        if (topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el)) {
+                            continue;
+                        }
+
+                        // Skip ancestors whose children already carry all the text (avoid duplicate wrapper boxes)
+                        if (el.tagName === 'LI' && el.querySelector('a, button, p, h3, h4')) continue;
+
+                        seen.add(dedupeKey);
+                        const fontSize = parseFloat(style.fontSize || '14');
+                        const fontWeight = parseInt(style.fontWeight || '400', 10) || 400;
+                        out.push({
+                            tag: el.tagName.toLowerCase(),
+                            text: rawText.slice(0, 70),
+                            fg: [parseInt(colorMatch[1], 10), parseInt(colorMatch[2], 10), parseInt(colorMatch[3], 10)],
+                            fgAlpha: fgA * opacity,
+                            fontSize,
+                            fontWeight,
+                            rect: {
+                                x: Math.max(0, rect.left),
+                                y: Math.max(0, rect.top),
+                                w: Math.min(vw - Math.max(0, rect.left), rect.width),
+                                h: Math.min(vh - Math.max(0, rect.top), rect.height),
+                            },
+                        });
+                    }
+                    return out;
+                }"""
+            )
+
+            if not candidates:
+                return {"checked_count": 0, "severe_count": 0, "failures": []}
+
+            # 2. Sample rendered pixels behind each candidate using an offscreen canvas on main page
+            audit = self.page.evaluate(
+                """async ({ b64, items, ox, oy }) => {
+                    const img = new Image();
+                    img.src = 'data:image/png;base64,' + b64;
+                    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; });
+
+                    const canvas = document.createElement('canvas');
+                    canvas.width = img.naturalWidth;
+                    canvas.height = img.naturalHeight;
+                    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                    ctx.drawImage(img, 0, 0);
+
+                    const scaleX = img.naturalWidth / (window.innerWidth || 1280);
+                    const scaleY = img.naturalHeight / (window.innerHeight || 800);
+
+                    const toLin = (c) => {
+                        const s = c / 255;
+                        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+                    };
+                    const lum = (r, g, b) => 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+                    const contrast = (c1, c2) => {
+                        const l1 = lum(c1[0], c1[1], c1[2]);
+                        const l2 = lum(c2[0], c2[1], c2[2]);
+                        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+                    };
+
+                    const failures = [];
+                    let severeCount = 0;
+
+                    for (const item of items) {
+                        const x0 = Math.round((item.rect.x + ox) * scaleX);
+                        const y0 = Math.round((item.rect.y + oy) * scaleY);
+                        const w = Math.max(4, Math.round(item.rect.w * scaleX));
+                        const h = Math.max(4, Math.round(item.rect.h * scaleY));
+
+                        // Sample perimeter points (2px inside edges + corners) to capture actual background behind text
+                        const pts = [
+                            [x0 + 2, y0 + 2],
+                            [x0 + w - 3, y0 + 2],
+                            [x0 + 2, y0 + h - 3],
+                            [x0 + w - 3, y0 + h - 3],
+                            [x0 + Math.round(w * 0.25), y0 + 2],
+                            [x0 + Math.round(w * 0.5), y0 + 2],
+                            [x0 + Math.round(w * 0.75), y0 + 2],
+                            [x0 + Math.round(w * 0.25), y0 + h - 3],
+                            [x0 + Math.round(w * 0.5), y0 + h - 3],
+                            [x0 + Math.round(w * 0.75), y0 + h - 3],
+                            [x0 + 2, y0 + Math.round(h * 0.5)],
+                            [x0 + w - 3, y0 + Math.round(h * 0.5)],
+                        ];
+
+                        const bgSamples = [];
+                        for (const [px, py] of pts) {
+                            const cx = Math.max(0, Math.min(canvas.width - 1, px));
+                            const cy = Math.max(0, Math.min(canvas.height - 1, py));
+                            const data = ctx.getImageData(cx, cy, 1, 1).data;
+                            // Skip pixels that match text glyph ink closely (stroke hit)
+                            const distToFg = Math.abs(data[0] - item.fg[0]) + Math.abs(data[1] - item.fg[1]) + Math.abs(data[2] - item.fg[2]);
+                            if (distToFg > 25) {
+                                bgSamples.push([data[0], data[1], data[2]]);
+                            }
+                        }
+
+                        // If every sample matched fg (e.g. text almost invisible against identical bg), include raw center-edge pixels
+                        if (bgSamples.length < 3) {
+                            for (const [px, py] of pts.slice(0, 6)) {
+                                const cx = Math.max(0, Math.min(canvas.width - 1, px));
+                                const cy = Math.max(0, Math.min(canvas.height - 1, py));
+                                const data = ctx.getImageData(cx, cy, 1, 1).data;
+                                bgSamples.push([data[0], data[1], data[2]]);
+                            }
+                        }
+
+                        // Median background RGB across perimeter samples
+                        const med = (idx) => {
+                            const arr = bgSamples.map(s => s[idx]).sort((a, b) => a - b);
+                            return arr[Math.floor(arr.length / 2)];
+                        };
+                        const bg = [med(0), med(1), med(2)];
+
+                        // Alpha-composite fg over bg if semi-transparent
+                        const a = Math.max(0, Math.min(1, item.fgAlpha || 1));
+                        const effFg = [
+                            Math.round(item.fg[0] * a + bg[0] * (1 - a)),
+                            Math.round(item.fg[1] * a + bg[1] * (1 - a)),
+                            Math.round(item.fg[2] * a + bg[2] * (1 - a)),
+                        ];
+
+                        const ratio = contrast(effFg, bg);
+                        const isLarge = item.fontSize >= 24 || (item.fontSize >= 18.5 && item.fontWeight >= 700);
+                        const wcagRequired = isLarge ? 3.0 : 4.5;
+                        const severeThreshold = isLarge ? 2.6 : 3.5;
+
+                        if (ratio < severeThreshold) {
+                            severeCount++;
+                            failures.push({
+                                tag: item.tag,
+                                text: item.text,
+                                ratio: Math.round(ratio * 100) / 100,
+                                required: wcagRequired,
+                                severe: true,
+                                fg: `rgb(${effFg[0]},${effFg[1]},${effFg[2]})`,
+                                bg: `rgb(${bg[0]},${bg[1]},${bg[2]})`,
+                                fontSize: Math.round(item.fontSize),
+                            });
+                        }
+                    }
+
+                    // Sort worst contrast first
+                    failures.sort((a, b) => a.ratio - b.ratio);
+                    return {
+                        checked_count: items.length,
+                        severe_count: severeCount,
+                        failures: failures.slice(0, 8),
+                    };
+                }""",
+                {"b64": screenshot_b64, "items": candidates, "ox": offset_x, "oy": offset_y},
+            )
+            return audit if isinstance(audit, dict) else {"checked_count": 0, "severe_count": 0, "failures": []}
+        except Exception as e:
+            print(f"[BrowserAgent] Pixel contrast audit note: {e}")
+            return {"checked_count": 0, "severe_count": 0, "failures": []}
+
     def click(self, selector: str, wait_ms: int = 500, label: str | None = None) -> str:
         """Click an element in the target frame with visual ghost cursor movement and ripple."""
         target = self.get_target_frame()

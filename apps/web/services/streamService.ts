@@ -41,10 +41,12 @@ class StreamService {
     userRequest: string,
     attachedFiles: string[] = [],
     mode: "plan" | "build" = "plan",
-    existingTurnId?: string
+    existingTurnId?: string,
+    forceRestart = false
   ): Promise<void> {
-    // If a stream is already running for this project, do not duplicate
-    if (this.isStreaming(projectId)) {
+    if (forceRestart) {
+      this.abortStream(projectId);
+    } else if (this.isStreaming(projectId)) {
       console.warn(`[StreamService] Stream already active for project ${projectId}`);
       return;
     }
@@ -60,7 +62,7 @@ class StreamService {
       status: 'working',
     };
 
-    // Initialize in global Zustand store
+    // Atomically initialize/replace turn in global Zustand store (prevents empty-screen flash on Retry)
     useGenerationStore.getState().startRun(projectId, initialTurn);
 
     const controller = new AbortController();
@@ -106,11 +108,22 @@ class StreamService {
       if (err.name === 'AbortError') {
         console.log(`[StreamService] Stream aborted for ${projectId}`);
       } else {
-        console.error(`[StreamService] Generation failed for ${projectId}:`, err);
-        useGenerationStore.getState().failRun(projectId, err.message || "Generation failed.");
+        const latestRun = useGenerationStore.getState().runs[projectId];
+        const alreadySettled =
+          latestRun?.liveTurn?.status === 'completed' ||
+          latestRun?.liveTurn?.status === 'stopped' ||
+          Boolean(latestRun?.clarification);
+        if (alreadySettled) {
+          console.debug(`[StreamService] Ignoring post-completion stream close for ${projectId}:`, err?.message);
+        } else {
+          console.error(`[StreamService] Generation failed for ${projectId}:`, err);
+          useGenerationStore.getState().failRun(projectId, err.message || "Generation failed.");
+        }
       }
     } finally {
-      this.activeStreams.delete(projectId);
+      if (this.activeStreams.get(projectId) === controller) {
+        this.activeStreams.delete(projectId);
+      }
     }
   }
 
@@ -179,11 +192,20 @@ class StreamService {
       await this._consumeStream(projectId, response.body);
     } catch (err: any) {
       if (err.name !== 'AbortError') {
-        console.error(`[StreamService] Reconnect failed for ${projectId}:`, err);
-        useGenerationStore.getState().failRun(projectId, err.message || 'Reconnect failed.');
+        const latestRun = useGenerationStore.getState().runs[projectId];
+        const alreadySettled =
+          latestRun?.liveTurn?.status === 'completed' ||
+          latestRun?.liveTurn?.status === 'stopped' ||
+          Boolean(latestRun?.clarification);
+        if (!alreadySettled) {
+          console.error(`[StreamService] Reconnect failed for ${projectId}:`, err);
+          useGenerationStore.getState().failRun(projectId, err.message || 'Reconnect failed.');
+        }
       }
     } finally {
-      this.activeStreams.delete(projectId);
+      if (this.activeStreams.get(projectId) === controller) {
+        this.activeStreams.delete(projectId);
+      }
       // Always ensure isGenerating is reset when attachToStream finishes
       const currentRun = useGenerationStore.getState().runs[projectId];
       if (currentRun?.isGenerating) {
@@ -248,11 +270,20 @@ class StreamService {
       if (err.name === 'AbortError') {
         console.log(`[StreamService] Resume stream aborted for ${projectId}`);
       } else {
-        console.error(`[StreamService] Resume failed for ${projectId}:`, err);
-        useGenerationStore.getState().failRun(projectId, err.message || 'Resume failed.');
+        const latestRun = useGenerationStore.getState().runs[projectId];
+        const alreadySettled =
+          latestRun?.liveTurn?.status === 'completed' ||
+          latestRun?.liveTurn?.status === 'stopped' ||
+          Boolean(latestRun?.clarification);
+        if (!alreadySettled) {
+          console.error(`[StreamService] Resume failed for ${projectId}:`, err);
+          useGenerationStore.getState().failRun(projectId, err.message || 'Resume failed.');
+        }
       }
     } finally {
-      this.activeStreams.delete(projectId);
+      if (this.activeStreams.get(projectId) === controller) {
+        this.activeStreams.delete(projectId);
+      }
     }
   }
 
@@ -260,110 +291,147 @@ class StreamService {
     const reader = streamBody.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let currentEventType = 'message';
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.replace(/\r$/, '');
+      if (!line) {
+        // Blank line marks end of an SSE event frame — reset event type to default
+        currentEventType = 'message';
+        return;
+      }
+      if (line.startsWith(':')) {
+        // SSE comment / heartbeat line — ignore
+        return;
+      }
+      if (line.startsWith('event:')) {
+        currentEventType = line.slice(6).trim() || 'message';
+        if (currentEventType === 'done') {
+          useGenerationStore.getState().completeRun(projectId);
+        } else if (currentEventType === 'stopped') {
+          useGenerationStore.getState().stopRun(projectId);
+        }
+        return;
+      }
+      if (!line.startsWith('data:')) {
+        return;
+      }
+
+      const jsonString = line.slice(5).trim();
+      // Skip empty keepalive payloads (e.g. `event: ping` with `data: `)
+      if (!jsonString || currentEventType === 'ping') {
+        return;
+      }
+
+      try {
+        const eventData = JSON.parse(jsonString);
+
+        if (currentEventType === 'error') {
+          useGenerationStore.getState().failRun(projectId, eventData.message || 'Pipeline failed.');
+          return;
+        }
+        if (currentEventType === 'done' || currentEventType === 'stopped') {
+          return;
+        }
+
+        if (eventData.title) {
+          useProjectStore.getState().updateProjectTitle(projectId, eventData.title);
+          useGenerationStore.getState().setProjectTitle(projectId, eventData.title);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('forge:project_title_updated', {
+                detail: { projectId, title: eventData.title },
+              })
+            );
+          }
+        } else if (eventData.status === 'awaiting_input' && eventData.clarification) {
+          useGenerationStore.getState().pauseForClarification(projectId, eventData.clarification);
+        } else if (eventData.node === 'clarify' && eventData.clarification) {
+          useGenerationStore.getState().pauseForClarification(projectId, eventData.clarification);
+        } else if (eventData.node === 'error' || eventData.status === 'error') {
+          const errMsg = eventData.message || 'Generation error';
+          useGenerationStore.getState().failRun(projectId, errMsg);
+        } else if (eventData.node === 'blocked') {
+          const rawMsg = eventData.message || 'I specialize in designing and generating UI prototypes. Tell me what interface you would like to build!';
+          const cleanMsg = rawMsg.replace(/^request blocked:?\s*/i, '');
+          const suggestions = Array.isArray(eventData.suggestions) && eventData.suggestions.length > 0
+            ? eventData.suggestions
+            : [
+                'Create a web application',
+                'Build a modern dashboard',
+                'Design a landing page',
+              ];
+          useGenerationStore.getState().completeRun(projectId, cleanMsg, suggestions);
+        } else if (eventData.type === 'browser_frame' || eventData.browser_frame) {
+          useGenerationStore.getState().setBrowserFrame(
+            projectId,
+            eventData.browser_frame,
+            eventData.action || null
+          );
+        } else if (eventData.node === 'guardrail') {
+          return;
+        } else if (eventData.node === 'user') {
+          if (eventData.message) {
+            useGenerationStore.getState().answerClarification(projectId, eventData.message);
+          }
+          return;
+        } else if (eventData.node === 'clarify' && !eventData.clarification) {
+          // Ignore transient clarify step from polluting the workflow stepper
+          return;
+        } else if (eventData.node === 'summary') {
+          const summaryMsg = eventData.message || "UI prototype generation complete.";
+          const chips = Array.isArray(eventData.suggestions) ? eventData.suggestions : [];
+          useGenerationStore.getState().completeRun(projectId, summaryMsg, chips);
+        } else {
+          // Stepper update
+          if (eventData.node && eventData.node !== 'status') {
+            useGenerationStore.getState().appendStepEvent(projectId, eventData);
+          }
+
+          // Artifact updates
+          const artifacts: {
+            reactCode?: string;
+            generatedFiles?: Record<string, string>;
+            generatedDependencies?: Record<string, string>;
+            routes?: any[];
+            screenshotUrl?: string;
+            suggestions?: string[];
+          } = {};
+          if (eventData.screenshot_url) artifacts.screenshotUrl = eventData.screenshot_url;
+          if (eventData.react_code) artifacts.reactCode = eventData.react_code;
+          if (eventData.generated_files) artifacts.generatedFiles = eventData.generated_files;
+          if (eventData.generated_dependencies) artifacts.generatedDependencies = eventData.generated_dependencies;
+          if (eventData.routes) artifacts.routes = eventData.routes;
+          if (eventData.suggestions) artifacts.suggestions = eventData.suggestions;
+
+          if (Object.keys(artifacts).length > 0) {
+            useGenerationStore.getState().setArtifacts(projectId, artifacts);
+          }
+        }
+      } catch (jsonErr) {
+        console.warn("[StreamService] Failed to parse SSE data JSON:", jsonErr, jsonString.slice(0, 120));
+      }
+    };
 
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            for (const line of buffer.split('\n')) {
+              processLine(line);
+            }
+          }
+          break;
+        }
 
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';
 
         for (const line of lines) {
-          if (line.startsWith('event: ')) {
-            const eventType = line.replace('event: ', '').trim();
-            if (eventType === 'done') {
-              useGenerationStore.getState().completeRun(projectId);
-            } else if (eventType === 'stopped') {
-              useGenerationStore.getState().stopRun(projectId);
-            } else if (eventType === 'error') {
-              useGenerationStore.getState().failRun(projectId, "Pipeline failed.");
-            }
-          } else if (line.startsWith('data: ')) {
-            const jsonString = line.replace('data: ', '').trim();
-            try {
-              const eventData = JSON.parse(jsonString);
-
-              if (eventData.title) {
-                useProjectStore.getState().updateProjectTitle(projectId, eventData.title);
-                useGenerationStore.getState().setProjectTitle(projectId, eventData.title);
-                if (typeof window !== 'undefined') {
-                  window.dispatchEvent(
-                    new CustomEvent('forge:project_title_updated', {
-                      detail: { projectId, title: eventData.title },
-                    })
-                  );
-                }
-              } else if (eventData.status === 'awaiting_input' && eventData.clarification) {
-                useGenerationStore.getState().pauseForClarification(projectId, eventData.clarification);
-              } else if (eventData.node === 'clarify' && eventData.clarification) {
-                useGenerationStore.getState().pauseForClarification(projectId, eventData.clarification);
-              } else if (eventData.node === 'error' || eventData.status === 'error') {
-                const errMsg = eventData.message || 'Generation error';
-                useGenerationStore.getState().failRun(projectId, errMsg);
-              } else if (eventData.node === 'blocked') {
-                const rawMsg = eventData.message || 'I specialize in designing and generating UI prototypes. Tell me what interface you would like to build!';
-                const cleanMsg = rawMsg.replace(/^request blocked:?\s*/i, '');
-                const suggestions = Array.isArray(eventData.suggestions) && eventData.suggestions.length > 0
-                  ? eventData.suggestions
-                  : [
-                      'Create a web application',
-                      'Build a modern dashboard',
-                      'Design a landing page',
-                    ];
-                useGenerationStore.getState().completeRun(projectId, cleanMsg, suggestions);
-              } else if (eventData.type === 'browser_frame' || eventData.browser_frame) {
-                useGenerationStore.getState().setBrowserFrame(
-                  projectId,
-                  eventData.browser_frame,
-                  eventData.action || null
-                );
-              } else if (eventData.node === 'guardrail') {
-                continue;
-              } else if (eventData.node === 'user') {
-                if (eventData.message) {
-                  useGenerationStore.getState().answerClarification(projectId, eventData.message);
-                }
-                continue;
-              } else if (eventData.node === 'clarify' && !eventData.clarification) {
-                // Ignore transient clarify step from polluting the workflow stepper
-                continue;
-              } else if (eventData.node === 'summary') {
-
-                const summaryMsg = eventData.message || "UI prototype generation complete.";
-                const chips = Array.isArray(eventData.suggestions) ? eventData.suggestions : [];
-                useGenerationStore.getState().completeRun(projectId, summaryMsg, chips);
-              } else {
-                // Stepper update
-                if (eventData.node && eventData.node !== 'status') {
-                  useGenerationStore.getState().appendStepEvent(projectId, eventData);
-                }
-
-                // Artifact updates
-                const artifacts: {
-                  reactCode?: string;
-                  generatedFiles?: Record<string, string>;
-                  generatedDependencies?: Record<string, string>;
-                  routes?: any[];
-                  screenshotUrl?: string;
-                  suggestions?: string[];
-                } = {};
-                if (eventData.screenshot_url) artifacts.screenshotUrl = eventData.screenshot_url;
-                if (eventData.react_code) artifacts.reactCode = eventData.react_code;
-                if (eventData.generated_files) artifacts.generatedFiles = eventData.generated_files;
-                if (eventData.generated_dependencies) artifacts.generatedDependencies = eventData.generated_dependencies;
-                if (eventData.routes) artifacts.routes = eventData.routes;
-                if (eventData.suggestions) artifacts.suggestions = eventData.suggestions;
-
-                if (Object.keys(artifacts).length > 0) {
-                  useGenerationStore.getState().setArtifacts(projectId, artifacts);
-                }
-              }
-            } catch (jsonErr) {
-              console.warn("[StreamService] Failed to parse SSE data JSON:", jsonErr, jsonString);
-            }
-          }
+          processLine(line);
         }
       }
     } finally {

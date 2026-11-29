@@ -80,8 +80,13 @@ def evolve_node(state: ForgeState) -> Command:
     if not isinstance(contract, dict):
         contract = {}
 
-    affected_list = delta.affected_files or candidate_affected
-    preserve_list = list(set(contract.get("preserve", []) + delta.preserved_invariants + [f for f in existing_files.keys() if f not in affected_list]))
+    affected_list = list(delta.affected_files or candidate_affected)
+    if delta.theme_decision != "preserve" and "src/index.css" not in affected_list:
+        affected_list.append("src/index.css")
+    preserve_list = [
+        f for f in set(contract.get("preserve", []) + delta.preserved_invariants + [f for f in existing_files.keys() if f not in affected_list])
+        if f not in affected_list
+    ]
 
     contract["preserve"] = preserve_list
     contract["allowed_to_modify"] = affected_list

@@ -13,11 +13,12 @@ import {
   StepDescription,
   StepStatus 
 } from '@/components/ui/stepper';
-import { Check, CheckCircle2, ChevronDown, ChevronUp, Layers, Sparkles, Square } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, ChevronDown, ChevronUp, Layers, Sparkles, Square } from 'lucide-react';
 import { cn } from 'cn';
 import { LiveAgentViewer } from '@/components/preview/LiveAgentViewer';
 
 const nodeTitleMap: Record<string, string> = {
+  url_reference: 'Design Reference URL',
   router: 'Scope & Intent Classification',
   patch: 'Surgical Patch Planning',
   evolve: 'Feature Architecture Planning',
@@ -155,6 +156,10 @@ export function AgentWorkflowStepper({
                   .replace(/_/g, ' ')
                   .replace(/\b\w/g, (char) => char.toUpperCase());
 
+              const isWarning =
+                step.status === 'warning' ||
+                (typeof step.message === 'string' && step.message.startsWith('⚠️'));
+
               return (
                 <Step key={index} status={status} isLast={isLast}>
                   {/* Vertical connector line to next step */}
@@ -162,7 +167,11 @@ export function AgentWorkflowStepper({
 
                   {/* Indicator Icon / Circle */}
                   <StepIndicator status={status}>
-                    {status === 'completed' && (
+                    {status === 'completed' && isWarning && (
+                      <AlertTriangle size={11} className="text-amber-400" />
+                    )}
+
+                    {status === 'completed' && !isWarning && (
                       <Check size={11} className="stroke-[3] text-emerald-400" />
                     )}
 
@@ -186,7 +195,9 @@ export function AgentWorkflowStepper({
                       )}
                     </div>
                     {step.message && (
-                      <StepDescription>{step.message}</StepDescription>
+                      <StepDescription className={isWarning ? 'text-amber-300/90' : undefined}>
+                        {step.message}
+                      </StepDescription>
                     )}
                     {/* Live Browser Screencast Viewport during Render & Verification */}
                     {isActive && (step.node === 'render_ui' || step.node === 'visual_critic') && browserFrame && (

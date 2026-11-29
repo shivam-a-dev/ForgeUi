@@ -67,9 +67,25 @@ class MultiFileArtifact(BaseModel):
         return res
 
 class CriticEvaluation(BaseModel):
-    is_approved: bool = Field(description="True if the UI looks good and matches the blueprint, False if there are visual bugs or missing features.")
-    issues: list[str] = Field(description="A list of specific visual or functional issues found.")
-    repair_instructions: str = Field(description="Specific instructions for the code agent on how to fix the issues.")
+    completeness_score: int = Field(
+        default=8,
+        description="Score 1-10: Does the UI implement all requested sections, pages, domain content, and features with real depth rather than a bare stub or thin placeholder?"
+    )
+    visual_craft_score: int = Field(
+        default=8,
+        description="Score 1-10: Typography hierarchy, visual balance, color contrast, spacing, polish, and clean responsive layout without clipping, overlap, or empty voids."
+    )
+    interactivity_and_motion_score: int = Field(
+        default=8,
+        description="Score 1-10: Working interactive states/controls and faithful execution of any requested animations, transitions, or custom illustrations."
+    )
+    missing_requirements: list[str] = Field(
+        default_factory=list,
+        description="Concrete requirements, sections, features, or visual elements from the user prompt or blueprint that are missing, stubbed, or overly minimal. Empty list only when fully satisfied."
+    )
+    is_approved: bool = Field(description="True ONLY if the UI is complete, visually polished, free of broken elements/overflow, and faithfully satisfies the user request and blueprint (all scores >= 7 and missing_requirements empty). False if half-baked, stubbed, visually broken, or missing requested elements.")
+    issues: list[str] = Field(description="A list of specific visual, completeness, or functional issues found.")
+    repair_instructions: str = Field(description="Concrete, file-specific instructions for the refiner on exactly what to expand, fix, or restyle.")
 
 
 class SummaryOutput(BaseModel):
@@ -282,8 +298,8 @@ class ScreenshotIntentClassification(BaseModel):
         description=(
             "Classified intent of the attached screenshot:\n"
             "- 'bug_report': The screenshot demonstrates a visual bug, rendering defect, styling failure, or missing element on the EXISTING app UI that needs fixing.\n"
-            "- 'design_reference': The screenshot is an external design inspiration, style reference, or layout idea to incorporate into the existing project without deleting current logic.\n"
-            "- 'vision_clone': The user wants to replicate or recreate the complete UI screen shown in the screenshot from scratch."
+            "- 'design_reference': The screenshot is external inspiration, content source, or a visual style reference to reimagine, expand, animate, or incorporate without literal 1:1 cloning.\n"
+            "- 'vision_clone': The user explicitly wants a faithful 1:1 pixel/layout replication of the screenshot from scratch."
         )
     )
     reasoning: str = Field(description="Brief explanation of why this intent was chosen based on prompt and image.")
@@ -515,17 +531,32 @@ class WorkerResult(TypedDict):
 class ProjectBlueprint(BaseModel):
     app_name: str = Field(
         default="",
-        description="A creative, catchy, contextual name for the product/application based on the user's requirements and domain (e.g. 'ZenithFlow', 'OmniMetrics', 'VerveHQ', 'KiteHealth', 'NexusVault', 'LuminaPay'). NEVER use 'ForgeUI'."
+        description="An original, domain-grounded name for the product/application tailored to the user's request. NEVER use 'ForgeUI'."
+    )
+
+    layout_strategy: str = Field(
+        default="",
+        description="Free-form design brief written for THIS product: the navigation model, page/section structure, information density, visual personality, and motion tone that best serve the user's request, reasoned from the request itself (not picked from a fixed category)."
+    )
+
+    visual_metaphor: str = Field(
+        default="",
+        description="Optional storytelling, ambient motion, or illustrated visual motif requested by the user, kept strictly separate from the product's brand name and logo. Leave empty if none is requested."
+    )
+
+    sections_spec: list[str] = Field(
+        default_factory=list,
+        description="Section-by-section or view-by-view specification detailing headings, domain content depth, interactive controls/states, and visual/motion treatment tailored to the product."
     )
 
     palette_theme: str = Field(
         default="Modern Dark",
-        description="A bespoke, domain-specific color palette and theme mode for this app. Examples: 'Emerald Obsidian (deep obsidian-950, emerald-500 accents, mint indicators)', 'Cyber Amber (zinc-950, electric amber-500, warm glow)', 'Clean Modern Light (pure white/slate-50, vibrant blue-600/indigo accents, crisp borders)', 'Ocean Cyan (navy-950, electric cyan-400, frosted glass)'. Avoid generic purple/indigo dark theme."
+        description="Color palette and theme mode for this specific product, with concrete hex values for background, surface, text, primary, and accent. Derived from the user's stated preference, any reference image, or the product's personality — not from a fixed preset list."
     )
 
     logo_concept: str = Field(
         default="",
-        description="A bespoke brand emblem and geometric mark tailored specifically to the app name and domain (e.g. 'ZenithFlow: dual interlocking orbital arcs in CSS gradient badge', 'NexusVault: geometric interlocking isometric vault emblem', 'LuminaPay: dual-arc fluid prism bezier curves'). Avoid generic Lucide placeholder icons."
+        description="A concise brand emblem concept tailored to this product's name and domain. Avoid generic placeholder icons."
     )
 
     logo_url: str | None = Field(
@@ -623,6 +654,7 @@ class ForgeState(TypedDict, total=False):
     image_intent: str | None
     image_intent_reasoning: str | None
     reference_visual_language: str | None
+    url_reference_warnings: list[str] | None
 
     # Context for regression-safe follow-ups
     baseline_screenshot: dict | None          # Screenshot of the version before this turn ({"b64", "mime_type"})
@@ -655,6 +687,8 @@ class WorkerState(TypedDict, total=False):
     user_request: str
     task: dict
     project_id: str
+    attached_images: list[dict]
+    attached_files: list[str]
 
 
 @dataclass

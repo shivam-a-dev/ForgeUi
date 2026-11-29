@@ -75,6 +75,29 @@ export function cn(...inputs) {
                             DEFAULT: 'rgb(var(--accent) / <alpha-value>)',
                             foreground: 'rgb(var(--accent-foreground) / <alpha-value>)',
                         }},
+                        primary: {{
+                            DEFAULT: 'rgb(var(--primary) / <alpha-value>)',
+                            foreground: 'rgb(var(--primary-foreground) / <alpha-value>)',
+                        }},
+                        secondary: {{
+                            DEFAULT: 'rgb(var(--secondary) / <alpha-value>)',
+                            foreground: 'rgb(var(--secondary-foreground) / <alpha-value>)',
+                        }},
+                        destructive: {{
+                            DEFAULT: 'rgb(var(--destructive) / <alpha-value>)',
+                            foreground: 'rgb(var(--destructive-foreground) / <alpha-value>)',
+                        }},
+                        ring: 'rgb(var(--ring) / <alpha-value>)',
+                    }},
+                    fontFamily: {{
+                        sans: ['var(--font-sans)', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+                        heading: ['var(--font-heading)', 'var(--font-sans)', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+                        mono: ['var(--font-mono)', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+                    }},
+                    borderRadius: {{
+                        DEFAULT: 'var(--radius)',
+                        lg: 'calc(var(--radius) + 4px)',
+                        xl: 'calc(var(--radius) + 8px)',
                     }},
                 }},
             }},
@@ -94,6 +117,17 @@ export function cn(...inputs) {
             --muted-foreground: 100 116 139;
             --accent: 238 242 255;
             --accent-foreground: 79 70 229;
+            --primary: 79 70 229;
+            --primary-foreground: 255 255 255;
+            --secondary: 241 245 249;
+            --secondary-foreground: 15 23 42;
+            --destructive: 239 68 68;
+            --destructive-foreground: 255 255 255;
+            --ring: 79 70 229;
+            --radius: 0.75rem;
+            --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            --font-heading: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         }}
         .dark {{
             --background: 2 6 23;
@@ -105,19 +139,30 @@ export function cn(...inputs) {
             --muted-foreground: 148 163 184;
             --accent: 49 46 129;
             --accent-foreground: 129 140 248;
+            --primary: 99 102 241;
+            --primary-foreground: 255 255 255;
+            --secondary: 30 41 59;
+            --secondary-foreground: 248 250 252;
+            --destructive: 220 38 38;
+            --destructive-foreground: 248 250 252;
+            --ring: 99 102 241;
         }}
-        html, body {{
+        html {{
+            margin: 0;
+            padding: 0;
+            overflow-x: clip;
+        }}
+        body {{
             margin: 0;
             padding: 0;
             width: 100%;
-            min-height: 100%;
-            overflow-x: hidden;
+            min-height: 100vh;
+            overflow-x: clip;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         }}
         #root {{
             width: 100%;
             min-height: 100vh;
-            overflow-x: hidden;
         }}
         pre {{
             white-space: pre-wrap !important;

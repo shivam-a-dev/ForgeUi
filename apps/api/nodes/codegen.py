@@ -9,15 +9,80 @@ multimodal reference screenshots (Vision-to-Code), supporting iterative repair a
 import os
 import json
 import re
+import time
 from langchain_core.messages import HumanMessage
-from models import reasoning_model
+from langgraph.runtime import Runtime
+from models import coder_model_candidates, reasoning_model_candidates
 from prompts import CODEGEN_PROMPT, IMAGE_TO_CODE_PROMPT, SURGICAL_CODEGEN_PROMPT
-from schemas import ForgeState, MultiFileArtifact
+from schemas import ForgeState, MultiFileArtifact, ProjectContext
 from services.ast_validator import extract_data_contract_context
 from services.content_inventory import format_inventory
 from services.version_history import get_version
+from utils.file_block_parser import (
+    FILE_BLOCK_OUTPUT_INSTRUCTIONS,
+    SURGICAL_FILE_BLOCK_OUTPUT_INSTRUCTIONS,
+    stream_file_blocks_with_fallbacks,
+)
+from utils.theme_utils import uses_design_tokens as _uses_design_tokens, wants_theme_toggle as _wants_theme_toggle
 
-codegen_model = reasoning_model.with_structured_output(MultiFileArtifact)
+
+def _append_file_block_format(messages, surgical: bool = False):
+    """Appends raw `<forge_file>` output format instructions to text or multimodal messages."""
+    instructions = SURGICAL_FILE_BLOCK_OUTPUT_INSTRUCTIONS if surgical else FILE_BLOCK_OUTPUT_INSTRUCTIONS
+    if not messages:
+        return messages
+    last = messages[-1]
+    if isinstance(last, HumanMessage):
+        if isinstance(last.content, list):
+            new_parts = list(last.content)
+            for idx, part in enumerate(new_parts):
+                if isinstance(part, dict) and part.get("type") == "text":
+                    new_parts[idx] = {**part, "text": part.get("text", "") + "\n\n" + instructions}
+                    return list(messages[:-1]) + [HumanMessage(content=new_parts)]
+            new_parts.insert(0, {"type": "text", "text": instructions})
+            return list(messages[:-1]) + [HumanMessage(content=new_parts)]
+        return list(messages[:-1]) + [HumanMessage(content=str(last.content) + "\n\n" + instructions)]
+    if isinstance(last, dict) and "content" in last:
+        return list(messages[:-1]) + [{**last, "content": str(last["content"]) + "\n\n" + instructions}]
+    return messages
+
+
+def _invoke_codegen(
+    messages,
+    use_frontier: bool,
+    wall_timeout: float = 140.0,
+    surgical: bool = False,
+    project_id: str | None = None,
+) -> MultiFileArtifact:
+    """
+    Streams multi-file codegen using raw `<forge_file>` blocks (zero JSON escaping overhead,
+    immune to LengthFinishReasonError truncation crashes, and bounded by a hard wall-clock timeout).
+    """
+    formatted_messages = _append_file_block_format(messages, surgical=surgical)
+    candidates = coder_model_candidates if use_frontier else reasoning_model_candidates
+    label_prefix = "generate_code_node" if use_frontier else "generate_code_node:surgical"
+
+    def _on_file(path: str, count: int, elapsed: float):
+        if not project_id:
+            return
+        try:
+            from services.run_manager import run_manager
+            run_manager.broadcast_node_progress(
+                project_id,
+                "generate_code",
+                f"Generated {path} ({count} file{'s' if count != 1 else ''}, {elapsed:.0f}s)...",
+            )
+        except Exception:
+            pass
+
+    return stream_file_blocks_with_fallbacks(
+        candidates,
+        formatted_messages,
+        label_prefix=label_prefix,
+        wall_timeout=90.0 if surgical else wall_timeout,
+        require_entry_file=not surgical,
+        on_file_streamed=_on_file if project_id else None,
+    )
 
 
 def extract_style_vocabulary(target_files_code: dict[str, str], fallback_theme: str = "") -> dict[str, str]:
@@ -41,7 +106,9 @@ def extract_style_vocabulary(target_files_code: dict[str, str], fallback_theme: 
     }
 
 
-def generate_code_node(state: ForgeState) -> dict:
+def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = None) -> dict:
+    ctx = getattr(runtime, "context", None)
+    project_id = getattr(ctx, "project_id", None) or state.get("project_id")
     blueprint = state.get("blueprint") or {}
     if hasattr(blueprint, "model_dump"):
         blueprint = blueprint.model_dump()
@@ -55,7 +122,7 @@ def generate_code_node(state: ForgeState) -> dict:
     bp_str = json.dumps(blueprint, indent=2)
     existing_files = state.get("generated_files") or {}
     existing_code = state.get("react_code")  # backward compat
-    user_request = state.get("user_request", "")
+    user_request = state.get("sanitized_request") or state.get("user_request", "")
     attached_images = state.get("attached_images") or []
     scope = state.get("scope", "scaffold")
     should_create_logo = bool(state.get("should_create_logo", False))
@@ -98,7 +165,10 @@ def generate_code_node(state: ForgeState) -> dict:
                 "status": "code_generated",
             }
 
-    is_vision_clone = (image_intent == "vision_clone") or (attached_images and not is_surgical)
+    is_vision_clone = (image_intent == "vision_clone") or (
+        attached_images and not is_surgical and not blueprint.get("sections_spec") and scope == "vision_replicate"
+    )
+    use_frontier_initial = not bool(repair_instructions)
 
     if attached_images and is_vision_clone:
         # ── Multimodal Vision-to-Code Track (Like Stitch / v0) ─────────
@@ -130,7 +200,7 @@ def generate_code_node(state: ForgeState) -> dict:
         
         message = HumanMessage(content=content_parts)
         print(f"[generate_code_node] Invoking multimodal Vision-to-Code generator with {len(attached_images)} reference image(s)...")
-        artifact: MultiFileArtifact = codegen_model.invoke([message])
+        artifact: MultiFileArtifact = _invoke_codegen([message], use_frontier=use_frontier_initial, project_id=project_id)
 
     elif is_surgical:
         # ── Lovable-Standard Intent-Constrained Surgical Modification Track ──
@@ -141,12 +211,30 @@ def generate_code_node(state: ForgeState) -> dict:
         lock_theme = contract.get("lock_theme", not change_req.get("affects_theme", False))
         lock_branding = contract.get("lock_branding", not should_create_logo)
         is_theme_request = not lock_theme
+        has_design_ref = bool(attached_images and image_intent == "design_reference")
+        token_based_project = _uses_design_tokens(existing_files)
+        pure_token_theme_swap = False
 
         if is_theme_request:
-            all_ui_files = [f for f in existing_files.keys() if f.endswith((".tsx", ".jsx"))]
-            for f in all_ui_files:
-                if f not in affected_files:
-                    affected_files.append(f)
+            if not has_design_ref and token_based_project:
+                if _wants_theme_toggle(user_request, state.get("delta_plan")):
+                    # Toggle needs src/index.css (.dark block) + only the root/nav file(s) holding the toggle button
+                    toggle_targets = ["src/index.css"]
+                    for cand in ("src/App.tsx", "src/components/Navbar.tsx", "src/components/Header.tsx", "src/components/Sidebar.tsx"):
+                        if cand in existing_files and cand not in toggle_targets:
+                            toggle_targets.append(cand)
+                    affected_files = toggle_targets
+                else:
+                    # Pure palette/theme replacement on a token-based app: edit src/index.css only so 0 TSX components drift
+                    affected_files = ["src/index.css"]
+                    pure_token_theme_swap = True
+            else:
+                if "src/index.css" not in affected_files:
+                    affected_files.append("src/index.css")
+                all_ui_files = [f for f in existing_files.keys() if f.endswith((".tsx", ".jsx"))]
+                for f in all_ui_files:
+                    if f not in affected_files:
+                        affected_files.append(f)
 
         if not affected_files:
             affected_files = ["src/App.tsx"]
@@ -184,7 +272,7 @@ def generate_code_node(state: ForgeState) -> dict:
             f"\n\n### PROJECT BLUEPRINT (Product Identity, Domain & Core Features):\n{bp_str}\n\n"
             f"USER FOLLOW-UP / MODIFICATION REQUEST:\n{user_request}\n\n"
             f"WORK SCOPE: {scope.upper()}\n"
-            f"TARGET AFFECTED FILES (Output updated code for ONLY these files in MultiFileArtifact.files):\n"
+            f"TARGET AFFECTED FILES (Output updated code for ONLY these files using <forge_file> blocks):\n"
             f"{affected_files}\n\n"
             f"### CRITICAL CODE PRESERVATION DIRECTIVE (ZERO REGRESSION):\n"
             f"- For each file in TARGET AFFECTED FILES, you are provided with its CURRENT SOURCE CODE below.\n"
@@ -263,15 +351,21 @@ def generate_code_node(state: ForgeState) -> dict:
             prompt += (
                 f"BESPOKE BRAND LOGO UPDATE:\n"
                 f"The user requested a new logo. The updated brand logo URL is: \"{blueprint['logo_url']}\"\n"
-                f"Render the brand logo element in the target header/sidebar as: `<img src=\"{blueprint['logo_url']}\" alt=\"{blueprint.get('app_name', 'Brand')} Logo\" className=\"w-9 h-9 rounded-xl object-contain shadow-sm shrink-0\" />`.\n\n"
+                f"Render it with this exact `src` URL, `alt=\"{blueprint.get('app_name', 'Brand')} Logo\"`, and an `onError` fallback, styled naturally to match the app's navigation.\n\n"
             )
 
         if is_theme_request:
-            prompt += (
-                f"THEME MODIFICATION DIRECTIVE:\n"
-                f"- Implement the requested theme change or toggle cleanly across target files.\n"
-                f"- Ensure root state and container styling reflect the user's intent.\n\n"
-            )
+            if pure_token_theme_swap:
+                prompt += (
+                    f"THEME MODIFICATION DIRECTIVE (TOKEN-ONLY SWAP):\n"
+                    f"- Update the `:root` CSS design tokens (`--background`, `--foreground`, `--card`, `--card-foreground`, `--muted`, `--muted-foreground`, `--border`, `--primary`, `--primary-foreground`, `--secondary`, `--secondary-foreground`, `--accent`, `--accent-foreground`, `--ring`, plus `--radius` / fonts if requested) in `src/index.css` as space-separated RGB triplets.\n"
+                    f"- Return ONLY `src/index.css` — do NOT modify or rewrite any `.tsx` components.\n\n"
+                )
+            else:
+                prompt += (
+                    f"THEME MODIFICATION DIRECTIVE:\n"
+                    f"- Update the CSS design tokens in `src/index.css` (`:root`, and `.dark` if adding a toggle) and wire the requested theme change cleanly across the target files without altering unrelated UI structure.\n\n"
+                )
 
         if repair_instructions:
             prompt += (
@@ -302,22 +396,64 @@ def generate_code_node(state: ForgeState) -> dict:
                     }
                 })
             message = HumanMessage(content=content_parts)
+            use_frontier_patch = bool((image_intent == "design_reference" or not lock_theme) and not repair_instructions)
             print(f"[generate_code_node] Generating multimodal surgical patch with {len(attached_images)} screenshot(s) (intent: {image_intent or 'bug_report'}) targeting {len(affected_files)} file(s): {affected_files}...")
-            artifact: MultiFileArtifact = codegen_model.invoke([message])
+            artifact: MultiFileArtifact = _invoke_codegen([message], use_frontier=use_frontier_patch, surgical=True, project_id=project_id)
         else:
+            use_frontier_patch = bool(not lock_theme and not repair_instructions and not pure_token_theme_swap)
             print(f"[generate_code_node] Generating intent-constrained surgical patch targeting {len(affected_files)} file(s): {affected_files}...")
-            artifact: MultiFileArtifact = codegen_model.invoke([
-                {"role": "user", "content": prompt}
-            ])
+            artifact: MultiFileArtifact = _invoke_codegen(
+                [{"role": "user", "content": prompt}],
+                use_frontier=use_frontier_patch,
+                surgical=True,
+                project_id=project_id,
+            )
 
     else:
         # ── Greenfield Scaffolding Track (Fresh Project Rebuild or Structural Repair) ──────
         prompt = CODEGEN_PROMPT.replace("{blueprint}", bp_str)
+        if user_request:
+            prompt += f"\n\nORIGINAL USER REQUEST:\n{user_request}\n"
+
+        # Only data-driven additions: the blueprint (incl. layout_strategy) already carries the design decisions.
+        visual_metaphor = (blueprint.get("visual_metaphor") or "").strip()
+        sections_spec = blueprint.get("sections_spec") or []
+        crafted_motif_code: str | None = None
+        if visual_metaphor and not repair_instructions:
+            from utils.svg_craft import craft_visual_motif_component
+            crafted_motif_code = craft_visual_motif_component(
+                visual_metaphor=visual_metaphor,
+                palette_theme=str(blueprint.get("palette_theme") or ""),
+                user_request=user_request,
+                project_id=project_id,
+            )
+
+        if crafted_motif_code:
+            prompt += (
+                f"\n\nPRE-BUILT STUDIO-GRADE VISUAL MOTIF COMPONENT (`src/components/VisualMotif.tsx`):\n"
+                f"- A dedicated vector illustrator has ALREADY created `src/components/VisualMotif.tsx` for: {visual_metaphor}\n"
+                f"- Component API: `import VisualMotif from './components/VisualMotif'` (or `'../components/VisualMotif'`), accepting `{{ className?: string; animate?: boolean }}`.\n"
+                f"- DO NOT rewrite or replace `src/components/VisualMotif.tsx`, and DO NOT draw a separate crude inline SVG for this subject.\n"
+                f"- Instead, import `<VisualMotif className=\"w-56 h-auto ...\" />` directly and render it ONCE inside a single `framer-motion` scroll/hover wrapper (`useScroll` + `useSpring` + `useTransform`) so it is IMMEDIATELY visible (`opacity: 1`, never `opacity: 0`!) at `scrollYProgress = 0` in the upper-right hero viewport and animates smoothly as requested (do not mount a duplicate static copy inside the Hero section).\n"
+                f"- Keep the product name (`{blueprint.get('app_name', 'Brand')}`), logo, and copy about the real product.\n"
+            )
+        elif visual_metaphor:
+            prompt += (
+                f"\n\nREQUESTED VISUAL MOTIF (KEEP SEPARATE FROM BRAND NAME/LOGO):\n"
+                f"- Build this as real illustrated/animated components (layered SVG + `framer-motion`), not a small icon: {visual_metaphor}\n"
+                f"- The product name (`{blueprint.get('app_name', 'Brand')}`), logo, and copy stay about the real product.\n"
+            )
+        if not sections_spec:
+            prompt += (
+                "\n\nNo `sections_spec` was planned for this run. Decide the structure and content directly from the user's request, "
+                "covering everything it implies with real domain content and working interactions.\n"
+            )
+
         if blueprint.get("logo_url"):
             prompt += (
-                f"\n\nBESPOKE BRAND LOGO URL (MANDATORY TO USE IN HEADER & SIDEBAR):\n"
+                f"\n\nBESPOKE BRAND LOGO URL:\n"
                 f"The brand logo URL is: \"{blueprint['logo_url']}\"\n"
-                f"You MUST render `<img src=\"{blueprint['logo_url']}\" alt=\"{blueprint.get('app_name', 'Brand')} Logo\" className=\"w-9 h-9 rounded-xl object-contain shadow-sm shrink-0\" />` in the navbar and sidebar.\n"
+                f"Render an `<img>` with that exact `src` URL, `alt=\"{blueprint.get('app_name', 'Brand')} Logo\"`, and an `onError` fallback, sized and placed naturally for this product's header/navigation.\n"
             )
 
         if repair_instructions:
@@ -327,10 +463,28 @@ def generate_code_node(state: ForgeState) -> dict:
                 f"DIRECTIVE: Fix these issues surgically. DO NOT delete, simplify, or dumb down existing components, cards, tables, charts, or Tailwind classes. PRESERVE and ELEVATE the visual design quality!"
             )
 
-        print("[generate_code_node] Generating multi-file project code from blueprint...")
-        artifact: MultiFileArtifact = codegen_model.invoke([
-            {"role": "user", "content": prompt}
-        ])
+        if attached_images:
+            prompt += (
+                f"\n\nATTACHED REFERENCE IMAGE(S) ({len(attached_images)}):\n"
+                f"Use the attached image(s) for domain content, product steps/terminology, and visual inspiration while fulfilling the full Project Blueprint (sections_spec, layout_strategy, visual_metaphor) and user request."
+            )
+            content_parts = [{"type": "text", "text": prompt}]
+            for img in attached_images:
+                content_parts.append({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{img.get('mime_type', 'image/png')};base64,{img['b64']}"
+                    }
+                })
+            print(f"[generate_code_node] Generating multimodal multi-file project from blueprint with {len(attached_images)} reference image(s)...")
+            artifact: MultiFileArtifact = _invoke_codegen([HumanMessage(content=content_parts)], use_frontier=use_frontier_initial, project_id=project_id)
+        else:
+            print("[generate_code_node] Generating multi-file project code from blueprint...")
+            artifact: MultiFileArtifact = _invoke_codegen(
+                [{"role": "user", "content": prompt}],
+                use_frontier=use_frontier_initial,
+                project_id=project_id,
+            )
 
     # Save all generated files to output/, merging with existing files to prevent accidental deletion
     os.makedirs("output", exist_ok=True)
@@ -342,13 +496,21 @@ def generate_code_node(state: ForgeState) -> dict:
             f.path: f.content for f in artifact.files if hasattr(f, "path")
         }
 
+    # Always preserve the dedicated studio-crafted VisualMotif component if generated in this run
+    if "crafted_motif_code" in locals() and crafted_motif_code:
+        incoming_files["src/components/VisualMotif.tsx"] = crafted_motif_code
+
     # SURGICAL SHIELD & PRESERVATION CONTRACT ENFORCER (Lovable Standard):
     # Strictly validate incoming files against the preservation contract.
     if is_surgical and incoming_files and existing_files:
         contract = preservation_contract if isinstance(preservation_contract, dict) else {}
         allowed_targets = set(contract.get("allowed_to_modify") or affected_files)
+        if not contract.get("lock_theme", True):
+            allowed_targets.add("src/index.css")
         allowed_creates = set(contract.get("allowed_to_create", []))
         preserved_files = set(contract.get("preserve", []))
+        if not contract.get("lock_theme", True):
+            preserved_files.discard("src/index.css")
         has_design_reference = bool(attached_images and image_intent == "design_reference")
 
         filtered_incoming = {}

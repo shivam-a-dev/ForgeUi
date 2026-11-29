@@ -21,6 +21,7 @@ declare global {
 }
 
 interface SandpackPreviewProps {
+  projectId?: string;
   reactCode?: string;
   generatedFiles?: Record<string, string> | null;
   generatedDependencies?: Record<string, string> | null;
@@ -128,6 +129,7 @@ function SandpackNotifier() {
  * responsive desktop/mobile view modes, and an automated headless mode for Playwright audits.
  */
 export default function SandpackPreview({
+  projectId,
   reactCode,
   generatedFiles,
   generatedDependencies,
@@ -141,6 +143,18 @@ export default function SandpackPreview({
     }
     return buildSandpackFiles(reactCode || '');
   }, [generatedFiles, reactCode]);
+
+  // Deterministic key so SandpackProvider cleanly resets its internal VFS & iframe
+  // whenever switching projects or when the file manifest changes (since autoReload is false).
+  const sandpackKey = useMemo(() => {
+    const fileListKey = Object.keys(files).sort().join('|');
+    let contentHash = 0;
+    for (const [k, v] of Object.entries(files)) {
+      const code = typeof v === 'string' ? v : v.code || '';
+      contentHash = ((contentHash << 5) - contentHash + k.length + code.length) | 0;
+    }
+    return `${projectId || 'preview'}:${fileListKey}:${contentHash}`;
+  }, [projectId, files]);
 
   // Synchronize route navigation to Sandpack preview iframe
   useEffect(() => {
@@ -239,6 +253,7 @@ export default function SandpackPreview({
           <div className="absolute top-2 left-1/2 -translate-x-1/2 w-28 h-4 bg-slate-800 rounded-full z-30 pointer-events-none" />
         )}
         <SandpackProvider
+          key={sandpackKey}
           template="react"
           files={files}
           customSetup={{

@@ -40,18 +40,18 @@ Most AI UI generators stop after emitting raw JSX—leaving broken imports, miss
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🧠 Multi-Agent LangGraph Swarm</h3>
+      <h3>🧠 Adaptive Multi-Agent LangGraph Swarm</h3>
       <p>
         Dedicated nodes for <strong>Guardrail</strong>, <strong>Dynamic Clarification</strong> (<code>interrupt()</code>),
-        <strong>Semantic Intent Routing</strong>, <strong>Specialist Swarm Planning</strong>,
-        <strong>Bespoke Logo Generation</strong>, and <strong>Multi-File Codegen</strong>.
+        <strong>Semantic Intent Routing</strong>, <strong>LLM-Decided Specialist Planning</strong>,
+        <strong>Dedicated SVG Craft</strong> (<code>VisualMotif.tsx</code>), and <strong>Streaming <code>&lt;forge_file&gt;</code> Codegen</strong> with live file-by-file progress.
       </p>
     </td>
     <td width="50%" valign="top">
-      <h3>🎨 Content-Preserving Redesigns</h3>
+      <h3>🎨 Design-System-First &amp; URL Design References</h3>
       <p>
-        Extracts a model-derived <code>ContentInventory</code> before broad edits and separates a reference image's
-        <strong>visual language</strong> from your product's <strong>domain data, KPI cards, charts, and tables</strong>.
+        Generates custom RGB CSS tokens in <code>src/index.css</code> (enabling token-only theme swaps), preserves domain data via <code>ContentInventory</code>,
+        and lets you paste <strong>public webpage URLs</strong> to extract live DOM colors, fonts, radii &amp; screenshots via Playwright—with clear login/CAPTCHA warnings when a page can't be read.
       </p>
     </td>
   </tr>
@@ -60,14 +60,14 @@ Most AI UI generators stop after emitting raw JSX—leaving broken imports, miss
       <h3>🔗 Universal ESM Linker &amp; TS Pre-Flight</h3>
       <p>
         Normalizes dual <code>export default</code> + named exports, verifies every <code>lucide-react</code> icon against
-        installed exports, and runs in-memory <code>ts.createProgram</code> semantic checks before browser boot.
+        installed exports, normalizes CSS tokens, and runs in-memory <code>ts.createProgram</code> semantic checks before browser boot.
       </p>
     </td>
     <td width="50%" valign="top">
-      <h3>👁️ Live 30 FPS CDP Visual QA &amp; Rollback</h3>
+      <h3>👁️ Live CDP Visual QA, Scroll &amp; WCAG Pixel Audit</h3>
       <p>
-        Streams real-time Chrome DevTools Protocol frames while auditing desktop (<code>1280×800</code>) and mobile
-        (<code>375×812</code>) viewports. Unresolved errors trigger <strong>Tier-4 Atomic Rollback</strong> to protect working versions.
+        Streams real-time Chrome DevTools Protocol frames while auditing desktop (<code>1280×800</code>), mid-scroll (<code>45%</code>), and mobile
+        (<code>375×812</code>) viewports with a zero-cost <strong>pixel-sampling WCAG 2.1 contrast gate</strong> and <strong>Tier-4 Atomic Rollback</strong>.
       </p>
     </td>
   </tr>
@@ -93,21 +93,22 @@ Most AI UI generators stop after emitting raw JSX—leaving broken imports, miss
 
 ```mermaid
 flowchart LR
-    Start([User Prompt / Image / Voice]) --> Guardrail[guardrail]
+    Start([User Prompt / URL / Image / Voice]) --> UrlRef[url_reference · Playwright DOM Tokens & Screenshot]
+    UrlRef --> Guardrail[guardrail]
     Guardrail --> Clarify[clarify / clarify_input]
     Clarify --> Router[router · Multimodal Intent & Version History]
-    Router -->|Greenfield| Planner[planner -> workers -> synthesize]
+    Router -->|Greenfield| Planner[planner -> optional workers -> synthesize]
     Router -->|Surgical / Redesign / Restore| Patch[patch]
     Router -->|Feature Extension| Evolve[evolve]
     Planner --> Logo[generate_logo]
-    Patch --> Codegen[generate_code]
+    Patch --> Codegen[generate_code · SVG Craft + Streaming <forge_file>]
     Evolve --> Codegen
     Logo --> Codegen
-    Codegen --> Render[render_ui · Sandpack + Playwright]
-    Render --> Critic[visual_critic · BEFORE / REF / OUTPUT]
+    Codegen --> Render[render_ui · Sandpack + Playwright Scroll & WCAG Audit]
+    Render --> Critic[visual_critic · BEFORE / REF / OUTPUT + WCAG Gate]
     Critic -->|Approved| Summary([summary -> Persist vN])
     Critic -->|Compile / Runtime Error| SyntaxFixer[syntax_fixer · VFS + TS Diagnostics]
-    Critic -->|Visual / Layout Issue| Refiner[visual_refiner · Multimodal Polish]
+    Critic -->|Visual / Contrast Issue| Refiner[visual_refiner · Multimodal Polish]
     SyntaxFixer --> Render
     Refiner --> Render
 ```
@@ -131,8 +132,9 @@ forge-ui/
     │   ├── graph.py                # LangGraph workflow & PostgresSaver checkpointer
     │   ├── schemas.py              # Structured-output schemas & ForgeState
     │   ├── nodes/                  # Modular nodes (clarify, router, codegen, critic, refiner, syntax_fixer)
-    │   ├── renderer/               # Playwright BrowserAgent, LLM QA Agent & Sandpack/HTML sandboxes
-    │   ├── services/               # RunManager SSE, VFS AST/TS validator, content inventory & version history
+    │   ├── renderer/               # Playwright BrowserAgent (CDP stream, scroll & WCAG pixel audit), QA Agent & Sandpack
+    │   ├── services/               # RunManager SSE, URL reference capture, VFS AST/TS validator, content inventory & versioning
+    │   ├── utils/                  # Streaming <forge_file> parser, SVG Craft pass, theme token utils & loop detector
     │   ├── .env.example            # Backend environment template
     │   └── pyproject.toml          # Python dependencies (uv)
     └── web/                        # Next.js App Router Frontend + Sandpack (:3000)
@@ -211,20 +213,22 @@ Or start each service individually with `make dev-api` and `make dev-web`.
 
 ## 🔀 Zero-Touch Model Swapping
 
-ForgeUI defaults to a resilient free-tier **Gemini + Codestral** cascade out of the box, and lets you upgrade any role to frontier models via a single line in `apps/api/.env`—no code edits required:
+ForgeUI separates **utility routing** (free-first `gemini-flash-lite-latest` with instant OpenRouter failover for `guardrail`, `clarify`, `router`, `planner`, `workers`, `syntax_fixer`, `qa_agent`, and `summary`) from **UI/code quality nodes** (defaulting to a fast, ultra-low-cost native-vision OpenRouter stack: **`z-ai/glm-5.3-flash`** → **`deepseek/deepseek-v4.1-flash`** → **`openai/gpt-6-luna`** with capped reasoning budgets for `synthesize`, `SVG Craft`, `generate_code`, `visual_critic`, and `visual_refiner`).
+
+You can override any role via a single line in `apps/api/.env`—no code edits required:
 
 ```env
-CODER_MODEL=claude-3-7-sonnet
-CRITIC_MODEL=claude-3-5-sonnet
+CODER_MODEL=openrouter/z-ai/glm-5.3-flash
+CRITIC_MODEL=openrouter/z-ai/glm-5.3-flash
 FAST_MODEL_NAME=gemini-flash-lite-latest
 ```
 
 | Provider | Example `CODER_MODEL` / `CRITIC_MODEL` Values | Routing |
 |---|---|---|
+| **OpenRouter (Default UI Stack)** | `openrouter/z-ai/glm-5.3-flash`, `openrouter/deepseek/deepseek-v4.1-flash`, `openrouter/openai/gpt-6-luna` | Via `OPENROUTER_API_KEY` (with automatic reasoning token caps) |
 | **Anthropic** | `claude-3-7-sonnet`, `claude-3-5-sonnet` | Direct via `ANTHROPIC_API_KEY` or auto-fallback to OpenRouter |
 | **OpenAI** | `gpt-4o`, `gpt-4o-mini`, `o3-mini` | Direct via `OPENAI_API_KEY` |
 | **Google Gemini** | `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-flash-lite-latest` | Direct via `GEMINI_API_KEY` |
-| **OpenRouter** | `openrouter/anthropic/claude-3.7-sonnet` | Via `OPENROUTER_API_KEY` |
 | **Mistral / Groq** | `codestral-latest`, `groq/llama-3.3-70b-versatile` | Via `MISTRAL_API_KEY` / `GROQ_API_KEY` |
 
 ---

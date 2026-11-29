@@ -196,28 +196,78 @@ async def trigger_ingestion(project_id: str, filename: str, background_tasks: Ba
         raise HTTPException(status_code=500, detail=f"Failed to queue ingestion: {str(e)}")
 
 
+from utils.project_title import derive_fallback_title
+
+
+def _persist_healed_titles(healed_map: dict[str, str]) -> None:
+    """Background task: persists healed titles back to Supabase so future fetches skip message lookups."""
+    for pid, title in healed_map.items():
+        try:
+            supabase.table("projects").update({"title": title}).eq("id", pid).execute()
+        except Exception as err:
+            print(f"[get_projects] Background title heal failed for {pid}: {err}")
+
+
 @router.get("", response_model=list[ProjectMetadata])
-async def get_projects():
-    """Fetches all projects for the sidebar, deduplicating multiple empty chats like ChatGPT."""
+async def get_projects(background_tasks: BackgroundTasks):
+    """Fetches all projects for the sidebar, deduplicating ONLY genuinely empty 'New Project' rows and auto-healing untitled active projects."""
     try:
         import asyncio
-        response = await asyncio.to_thread(
-            lambda: supabase.table("projects").select("*").order("created_at", desc=True).execute()
-        )
-        all_projects = response.data or []
-        
-        # Keep only the single most recent empty "New Project" so sidebar is not flooded
-        filtered = []
-        has_seen_empty = False
-        for p in all_projects:
-            if p.get("title") == "New Project":
-                if not has_seen_empty:
-                    filtered.append(p)
-                    has_seen_empty = True
-            else:
-                filtered.append(p)
 
-        return filtered
+        def _fetch():
+            response = supabase.table("projects").select("*").order("created_at", desc=True).execute()
+            all_projects = response.data or []
+
+            new_proj_ids = [p["id"] for p in all_projects if p.get("title") == "New Project" and p.get("id")]
+            non_empty_titles: dict[str, str] = {}
+
+            if new_proj_ids:
+                try:
+                    # Project ONLY lightweight JSON path (app_name) instead of full metadata (which holds large generated_files blobs)
+                    msg_res = (
+                        supabase.table("messages")
+                        .select("project_id, role, content, app_name:metadata->blueprint->>app_name")
+                        .in_("project_id", new_proj_ids)
+                        .order("created_at", desc=False)
+                        .execute()
+                    )
+                    for m in (msg_res.data or []):
+                        pid = m.get("project_id")
+                        if not pid:
+                            continue
+                        bp_name = (m.get("app_name") or "").strip()
+                        if bp_name and bp_name.lower() not in ("new project", "forgeui"):
+                            non_empty_titles[pid] = bp_name
+                        elif pid not in non_empty_titles and m.get("role") == "user" and m.get("content"):
+                            non_empty_titles[pid] = derive_fallback_title(m["content"])
+                        elif pid not in non_empty_titles:
+                            non_empty_titles[pid] = "Untitled Project"
+                except Exception as heal_err:
+                    print(f"[get_projects] Warning checking messages for 'New Project' rows: {heal_err}")
+
+            filtered = []
+            to_heal_in_bg: dict[str, str] = {}
+            has_seen_empty = False
+            for p in all_projects:
+                pid = p.get("id")
+                if p.get("title") == "New Project":
+                    if pid in non_empty_titles or (pid and run_manager.is_running(pid)):
+                        healed_title = non_empty_titles.get(pid) or "Active Project"
+                        p["title"] = healed_title
+                        filtered.append(p)
+                        if pid in non_empty_titles:
+                            to_heal_in_bg[pid] = healed_title
+                    elif not has_seen_empty:
+                        filtered.append(p)
+                        has_seen_empty = True
+                else:
+                    filtered.append(p)
+            return filtered, to_heal_in_bg
+
+        filtered_projects, to_heal = await asyncio.to_thread(_fetch)
+        if to_heal:
+            background_tasks.add_task(_persist_healed_titles, to_heal)
+        return filtered_projects
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch projects: {str(e)}")
 
@@ -318,13 +368,14 @@ async def get_project_history(project_id: str):
                     "message": f"Generated {len(react_code)} characters of code."
                 })
                 
-            # 6. Render UI & fresh Screenshot URL from Supabase
-            try:
-                cloud_path = f"projects/{project_id}/screenshots/screenshot.png"
-                res = supabase.storage.from_(settings.supabase_bucket).create_signed_url(cloud_path, expires_in=86400)
-                screenshot_url = res.get("signedURL") or res.get("signed_url")
-            except Exception:
-                screenshot_url = vals.get("screenshot_url")
+            # 6. Render UI & fresh Screenshot URL from Supabase (only if a screenshot was actually captured)
+            if vals.get("screenshot_path") or vals.get("screenshot_url"):
+                try:
+                    cloud_path = f"projects/{project_id}/screenshots/screenshot.png"
+                    res = supabase.storage.from_(settings.supabase_bucket).create_signed_url(cloud_path, expires_in=86400)
+                    screenshot_url = res.get("signedURL") or res.get("signed_url")
+                except Exception:
+                    screenshot_url = vals.get("screenshot_url")
                 
             if screenshot_url:
                 events.append({
@@ -360,20 +411,22 @@ async def get_project_history(project_id: str):
         else:
             summary_message = None
             suggestions = []
-            # Fallback: check Supabase storage directly in case files exist
-            try:
-                cloud_path = f"projects/{project_id}/screenshots/screenshot.png"
-                res = supabase.storage.from_(settings.supabase_bucket).create_signed_url(cloud_path, expires_in=86400)
-                screenshot_url = res.get("signedURL") or res.get("signed_url")
-            except Exception:
-                pass
-                
+            # Fallback: check Supabase storage directly in case legacy code artifact exists
             try:
                 code_path = f"projects/{project_id}/ForgeUIPrototype.tsx"
                 file_bytes = supabase.storage.from_(settings.supabase_bucket).download(code_path)
                 react_code = file_bytes.decode("utf-8", errors="replace")
             except Exception:
                 pass
+
+            # Note: create_signed_url succeeds even on nonexistent paths, so only sign screenshot if code exists
+            if react_code:
+                try:
+                    cloud_path = f"projects/{project_id}/screenshots/screenshot.png"
+                    res = supabase.storage.from_(settings.supabase_bucket).create_signed_url(cloud_path, expires_in=86400)
+                    screenshot_url = res.get("signedURL") or res.get("signed_url")
+                except Exception:
+                    pass
                 
             if react_code or screenshot_url:
                 suggestions = ["Switch to dark theme", "Add search and filter bar", "Make responsive for mobile"]
@@ -426,6 +479,7 @@ async def get_project_history(project_id: str):
                         if target_turn:
                             target_turn["answeredClarification"] = content
                             target_turn["clarification"] = None
+                            target_turn["assistantMessage"] = None
                             is_active = run_manager.is_running(project_id)
                             target_turn["status"] = "working" if is_active else "error"
                             if not is_active:

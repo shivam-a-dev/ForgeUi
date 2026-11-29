@@ -122,17 +122,8 @@ export function buildSandpackFilesFromProject(
     };
   }
 
-  const createEntryCode = (appImportPath: string, cssImportPath: string) => `import React, { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
-import * as _AppModule from "${appImportPath}";
-${cssImportPath ? `import "${cssImportPath}";` : ''}
-const App = _AppModule.default || _AppModule.App || Object.values(_AppModule).find((v) => typeof v === "function");
-
-// CRITICAL: Configure Tailwind for class-based dark mode & semantic design tokens
-if (typeof window !== "undefined") {
-  window.tailwind = window.tailwind || {};
-  window.tailwind.config = Object.assign(window.tailwind.config || {}, {
-    darkMode: "class",
+  const TAILWIND_TOKENS_CONFIG_JSON = JSON.stringify({
+    darkMode: 'class',
     theme: {
       extend: {
         colors: {
@@ -151,10 +142,44 @@ if (typeof window !== "undefined") {
             DEFAULT: 'rgb(var(--accent) / <alpha-value>)',
             foreground: 'rgb(var(--accent-foreground) / <alpha-value>)',
           },
+          primary: {
+            DEFAULT: 'rgb(var(--primary) / <alpha-value>)',
+            foreground: 'rgb(var(--primary-foreground) / <alpha-value>)',
+          },
+          secondary: {
+            DEFAULT: 'rgb(var(--secondary) / <alpha-value>)',
+            foreground: 'rgb(var(--secondary-foreground) / <alpha-value>)',
+          },
+          destructive: {
+            DEFAULT: 'rgb(var(--destructive) / <alpha-value>)',
+            foreground: 'rgb(var(--destructive-foreground) / <alpha-value>)',
+          },
+          ring: 'rgb(var(--ring) / <alpha-value>)',
+        },
+        fontFamily: {
+          sans: ['var(--font-sans)', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+          heading: ['var(--font-heading)', 'var(--font-sans)', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+          mono: ['var(--font-mono)', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+        },
+        borderRadius: {
+          DEFAULT: 'var(--radius)',
+          lg: 'calc(var(--radius) + 4px)',
+          xl: 'calc(var(--radius) + 8px)',
         },
       },
     },
   });
+
+  const createEntryCode = (appImportPath: string, cssImportPath: string) => `import React, { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import * as _AppModule from "${appImportPath}";
+${cssImportPath ? `import "${cssImportPath}";` : ''}
+const App = _AppModule.default || _AppModule.App || Object.values(_AppModule).find((v) => typeof v === "function");
+
+// CRITICAL: Configure Tailwind for class-based dark mode & semantic design tokens
+if (typeof window !== "undefined") {
+  window.tailwind = window.tailwind || {};
+  window.tailwind.config = Object.assign(window.tailwind.config || {}, ${TAILWIND_TOKENS_CONFIG_JSON});
 
   // Helper to apply route changes inside the Sandpack iframe
   function applyForgeRouteChange(targetRoute, targetLabel) {
@@ -251,8 +276,17 @@ root.render(
   sandpackFiles['/src/index.js'] = { code: createEntryCode(srcMainApp, srcCss), active: false };
   sandpackFiles['/src/index.tsx'] = { code: createEntryCode(srcMainApp, srcCss), active: false };
 
-  // Ensure index.css is imported if present
+  // Ensure index.css is imported if present, stripping raw @tailwind directives (Tailwind CDN is already loaded in index.html)
+  // and inlining the project's custom CSS AFTER fallback :root tokens in index.html so project design tokens ALWAYS win.
+  const rawProjectCss = sandpackFiles['/src/index.css']?.code || '';
+  const cleanedProjectCss = rawProjectCss
+    .replace(/^\s*@tailwind\s+(?:base|components|utilities)\s*;\s*$/gm, '')
+    .trim();
   if (sandpackFiles['/src/index.css']) {
+    sandpackFiles['/src/index.css'] = {
+      ...sandpackFiles['/src/index.css'],
+      code: cleanedProjectCss || rawProjectCss,
+    };
     sandpackFiles['/styles.css'] = {
       code: `@import './src/index.css';\n`,
       active: false,
@@ -262,6 +296,7 @@ root.render(
       active: false,
     };
   }
+  const safeInlineProjectCss = cleanedProjectCss.replace(/<\/style/gi, '<\\/style');
 
   // Explicitly provide both /index.html and /public/index.html with responsive viewport meta tag and Tailwind CDN
   const htmlTemplate = `<!DOCTYPE html>
@@ -273,30 +308,7 @@ root.render(
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
       if (window.tailwind) {
-        window.tailwind.config = Object.assign(window.tailwind.config || {}, {
-          darkMode: 'class',
-          theme: {
-            extend: {
-              colors: {
-                background: 'rgb(var(--background) / <alpha-value>)',
-                foreground: 'rgb(var(--foreground) / <alpha-value>)',
-                card: {
-                  DEFAULT: 'rgb(var(--card) / <alpha-value>)',
-                  foreground: 'rgb(var(--card-foreground) / <alpha-value>)',
-                },
-                border: 'rgb(var(--border) / <alpha-value>)',
-                muted: {
-                  DEFAULT: 'rgb(var(--muted) / <alpha-value>)',
-                  foreground: 'rgb(var(--muted-foreground) / <alpha-value>)',
-                },
-                accent: {
-                  DEFAULT: 'rgb(var(--accent) / <alpha-value>)',
-                  foreground: 'rgb(var(--accent-foreground) / <alpha-value>)',
-                },
-              },
-            },
-          },
-        });
+        window.tailwind.config = Object.assign(window.tailwind.config || {}, ${TAILWIND_TOKENS_CONFIG_JSON});
       }
       window.addEventListener('message', function(event) {
         if (event.data && event.data.type === 'forge-theme-change') {
@@ -329,8 +341,19 @@ root.render(
         --border: 226 232 240;
         --muted: 241 245 249;
         --muted-foreground: 100 116 139;
-        --accent: 238 242 255;
-        --accent-foreground: 79 70 229;
+        --accent: 241 245 249;
+        --accent-foreground: 15 23 42;
+        --primary: 15 23 42;
+        --primary-foreground: 255 255 255;
+        --secondary: 241 245 249;
+        --secondary-foreground: 15 23 42;
+        --destructive: 239 68 68;
+        --destructive-foreground: 255 255 255;
+        --ring: 15 23 42;
+        --radius: 0.75rem;
+        --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        --font-heading: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       }
       .dark {
         --background: 2 6 23;
@@ -342,16 +365,33 @@ root.render(
         --muted-foreground: 148 163 184;
         --accent: 49 46 129;
         --accent-foreground: 129 140 248;
+        --primary: 99 102 241;
+        --primary-foreground: 255 255 255;
+        --secondary: 30 41 59;
+        --secondary-foreground: 248 250 252;
+        --destructive: 220 38 38;
+        --destructive-foreground: 248 250 252;
+        --ring: 99 102 241;
       }
       *, *::before, *::after { box-sizing: border-box; }
-      html, body, #root {
-        height: 100%;
-        width: 100%;
+      html {
         margin: 0;
         padding: 0;
-        overflow-x: hidden;
+        overflow-x: clip;
+      }
+      body {
+        margin: 0;
+        padding: 0;
+        min-height: 100vh;
+        width: 100%;
+        overflow-x: clip;
+      }
+      #root {
+        min-height: 100vh;
+        width: 100%;
       }
     </style>
+    ${safeInlineProjectCss ? `<style id="forge-project-tokens">\n${safeInlineProjectCss}\n    </style>` : ''}
   </head>
   <body class="bg-transparent text-foreground antialiased">
     <div id="root"></div>

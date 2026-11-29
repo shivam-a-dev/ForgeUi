@@ -45,7 +45,7 @@ def generate_logo_node(state: ForgeState) -> dict:
     logo_concept = blueprint.get("logo_concept") or ""
     product_summary = blueprint.get("product_summary") or user_request
     meta = state.get("design_fork_metadata") or {}
-    image_prompt = (meta.get("image_prompt") or "").strip() or user_request
+    image_prompt = (meta.get("image_prompt") or "").strip() or logo_concept or product_summary or user_request
     image_seed = meta.get("image_seed")
     chosen_logo_url = (meta.get("chosen_logo_url") or "").strip() or None
 

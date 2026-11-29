@@ -1,6 +1,7 @@
 // app/login/page.tsx
 'use client'
 
+import { useEffect, useState } from 'react'
 import { createSupabaseBrowserClient } from '@/lib/supabase/client'
 import { Button } from '@/components/ui/button'
 
@@ -24,14 +25,31 @@ function GithubIcon({ size = 20 }: { size?: number }) {
 
 export default function LoginPage() {
   const supabase = createSupabaseBrowserClient()
+  const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const urlError = params.get('error_description') || params.get('error')
+    if (urlError) {
+      setError(urlError)
+    }
+  }, [])
 
   const handleLogin = async () => {
-    await supabase.auth.signInWithOAuth({
+    setError(null)
+    setLoading(true)
+    const { error } = await supabase.auth.signInWithOAuth({
       provider: 'github',
       options: {
         redirectTo: `${window.location.origin}/auth/callback`,
       },
     })
+    if (error) {
+      console.error('GitHub OAuth error:', error)
+      setError(error.message)
+      setLoading(false)
+    }
   }
 
   return (
@@ -40,13 +58,17 @@ export default function LoginPage() {
       <p className="text-slate-400">Sign in to generate UIs</p>
       <Button 
         onClick={handleLogin}
+        disabled={loading}
         variant="outline"
         size="lg"
         className="flex items-center gap-2 bg-slate-800 hover:bg-slate-700 border-slate-700 text-white px-6 py-3 font-medium transition-colors"
       >
         <GithubIcon size={20} />
-        Sign in with GitHub
+        {loading ? 'Redirecting...' : 'Sign in with GitHub'}
       </Button>
+      {error && (
+        <p className="text-sm text-red-400 max-w-md text-center">{error}</p>
+      )}
     </div>
   )
 }

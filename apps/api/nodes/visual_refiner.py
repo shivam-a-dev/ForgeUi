@@ -14,8 +14,9 @@ import json
 import os
 import re
 from langchain_core.messages import HumanMessage
-from models import reasoning_model
-from schemas import ForgeState, MultiFileArtifact
+from langgraph.runtime import Runtime
+from models import design_model_candidates
+from schemas import ForgeState, MultiFileArtifact, ProjectContext
 from services.ast_validator import (
     extract_data_contract_context,
     validate_and_autofix_vfs,
@@ -23,8 +24,10 @@ from services.ast_validator import (
 )
 from services.content_inventory import format_inventory
 from services.version_history import get_version
-
-refiner_model = reasoning_model.with_structured_output(MultiFileArtifact)
+from utils.file_block_parser import (
+    SURGICAL_FILE_BLOCK_OUTPUT_INSTRUCTIONS,
+    stream_file_blocks_with_fallbacks,
+)
 
 VISUAL_REFINER_PROMPT = """You are a Senior Design Systems Architect and Lead Frontend Engineer for ForgeUI.
 The Visual Critic and Browser QA Agent evaluated the rendered UI prototype and identified specific visual, styling, or responsive flaws.
@@ -54,7 +57,7 @@ CORE DESIGN & REFINEMENT DIRECTIVES:
    - Never delete, simplify, or replace working components with empty placeholders or mock comments.
 2. VISUAL POLISH & ELEVATION:
    - Ensure cohesive card surfaces, borders, and typography hierarchy.
-   - Use Tailwind's `dark:` classes or semantic tokens for theme harmony.
+   - Use the project's design tokens from `src/index.css` (`bg-background`, `bg-card`, `text-foreground`, `border-border`, `bg-primary`, etc.) for theme harmony.
    - Fix any text wrapping in navigation (use `whitespace-nowrap truncate`).
    - Ensure header elements, inputs, and action buttons have distinct spacing (`gap-3 sm:gap-4`) and never collide.
 3. RESPONSIVE DESIGN (375px Mobile & 1280px Desktop):
@@ -68,8 +71,7 @@ CORE DESIGN & REFINEMENT DIRECTIVES:
 CURRENT TARGET FILES:
 {target_files_context}
 
-Return a MultiFileArtifact with the updated, complete code for the refined files.
-"""
+Return ONLY the refined files using the `<forge_meta>` and `<forge_file path="...">...</forge_file>` output format below."""
 
 
 def _identify_refinement_targets(
@@ -125,8 +127,11 @@ def _identify_refinement_targets(
             if fpath in generated_files and fpath.endswith((".tsx", ".jsx")):
                 targets.append(fpath)
 
-    # 5. If mobile, theme, or global layout issue, ensure App.tsx and shell components are included
-    if not targets or any(kw in combined_lower for kw in ["theme", "mobile", "layout", "drawer", "overflow", "sidebar", "navbar", "header"]):
+    # 5. If mobile, theme, completeness, animation, or global layout issue, ensure App.tsx and shell components are included
+    if not targets or any(
+        kw in combined_lower
+        for kw in ["theme", "mobile", "layout", "drawer", "overflow", "sidebar", "navbar", "header", "missing", "stub", "section", "animation", "motion", "incomplete"]
+    ):
         if "src/App.tsx" in generated_files and "src/App.tsx" not in targets:
             targets.append("src/App.tsx")
         for fpath in generated_files:
@@ -141,11 +146,13 @@ def _identify_refinement_targets(
     return targets[:6]
 
 
-def visual_refiner_node(state: ForgeState) -> dict:
+def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = None) -> dict:
     """
     Refines visual styling, layout, theme, and responsiveness of target files
     based on the Visual Critic's evaluation.
     """
+    ctx = getattr(runtime, "context", None)
+    project_id = getattr(ctx, "project_id", None) or state.get("project_id")
     generated_files = dict(state.get("generated_files") or {})
     if not generated_files:
         print("[visual_refiner] No files available to refine. Skipping.")
@@ -156,10 +163,15 @@ def visual_refiner_node(state: ForgeState) -> dict:
     repair_instructions = critique.get("repair_instructions", "") if isinstance(critique, dict) else ""
     blueprint = state.get("blueprint") or {}
     bp_str = json.dumps(blueprint, indent=2) if blueprint else "No blueprint provided"
-    user_request = state.get("user_request", "") or state.get("sanitized_request", "")
+    user_request = state.get("sanitized_request") or state.get("user_request", "")
     palette_theme = blueprint.get("palette_theme") or "Modern Responsive Theme"
 
-    is_redesign = state.get("image_intent") == "design_reference"
+    is_follow_up = bool(
+        state.get("delta_plan")
+        or state.get("scope") in ("patch", "evolve")
+        or state.get("mode") == "iterate"
+    )
+    is_redesign = bool(is_follow_up and state.get("image_intent") == "design_reference")
     reference_visual_language = state.get("reference_visual_language")
 
     target_paths = _identify_refinement_targets(
@@ -235,14 +247,21 @@ def visual_refiner_node(state: ForgeState) -> dict:
     reference_visual_language = state.get("reference_visual_language")
     try:
         if attached_images:
-            ref_lang = f"\nExtracted Reference Visual Language:\n{reference_visual_language}\n" if reference_visual_language else ""
-            prompt += (
-                f"\n\nUSER REFERENCE SCREENSHOTS (VISUAL LANGUAGE ONLY — DO NOT COPY REFERENCE CONTENT):\n"
-                f"The user attached {len(attached_images)} reference screenshot(s). "
-                f"Adopt ONLY their visual styling (color palette, light/dark surface tones, border radii, shadows, typography, spacing, and layout grammar) into {blueprint.get('app_name', 'the existing application')}.\n"
-                f"{ref_lang}"
-                f"Keep 100% of {blueprint.get('app_name', 'the application')}'s own KPI cards, charts, tables, and domain content. Never copy the reference screenshot's own text, topics, calendars, schedules, or widgets.\n"
-            )
+            if is_redesign:
+                ref_lang = f"\nExtracted Reference Visual Language:\n{reference_visual_language}\n" if reference_visual_language else ""
+                prompt += (
+                    f"\n\nUSER REFERENCE SCREENSHOTS (VISUAL LANGUAGE ONLY — DO NOT COPY REFERENCE CONTENT):\n"
+                    f"The user attached {len(attached_images)} reference screenshot(s). "
+                    f"Adopt ONLY their visual styling (color palette, light/dark surface tones, border radii, shadows, typography, spacing, and layout grammar) into {blueprint.get('app_name', 'the existing application')}.\n"
+                    f"{ref_lang}"
+                    f"Keep 100% of {blueprint.get('app_name', 'the application')}'s own domain content, metrics, and features. Never copy the reference screenshot's unrelated topics or widgets.\n"
+                )
+            else:
+                prompt += (
+                    f"\n\nUSER ATTACHED REFERENCE IMAGE(S) ({len(attached_images)}):\n"
+                    f"Use the attached image(s) alongside the Project Blueprint and Critic Repair Instructions to ensure the UI faithfully fulfills both the domain content and requested visual/interactive quality.\n"
+                )
+            prompt += "\n\n" + SURGICAL_FILE_BLOCK_OUTPUT_INSTRUCTIONS
             content_parts = [{"type": "text", "text": prompt}]
             for img in attached_images:
                 content_parts.append({
@@ -252,11 +271,46 @@ def visual_refiner_node(state: ForgeState) -> dict:
                     }
                 })
             messages = [HumanMessage(content=content_parts)]
-            print(f"[visual_refiner] Invoking multimodal refiner with {len(attached_images)} reference image(s)...")
+            print(f"[visual_refiner] Streaming multimodal refiner with {len(attached_images)} reference image(s)...")
         else:
+            prompt += "\n\n" + SURGICAL_FILE_BLOCK_OUTPUT_INSTRUCTIONS
             messages = [{"role": "user", "content": prompt}]
 
-        artifact: MultiFileArtifact = refiner_model.invoke(messages)
+        def _on_refined_file(path: str, count: int, elapsed: float):
+            if not project_id:
+                return
+            try:
+                from services.run_manager import run_manager
+                run_manager.broadcast_node_progress(
+                    project_id,
+                    "visual_refiner",
+                    f"Refined {path} ({count} file{'s' if count != 1 else ''}, {elapsed:.0f}s)...",
+                )
+            except Exception:
+                pass
+
+        try:
+            artifact: MultiFileArtifact = stream_file_blocks_with_fallbacks(
+                design_model_candidates,
+                messages,
+                label_prefix="visual_refiner",
+                wall_timeout=90.0,
+                require_entry_file=False,
+                on_file_streamed=_on_refined_file if project_id else None,
+            )
+        except Exception as mm_err:
+            if attached_images:
+                print(f"[visual_refiner] Multimodal refiner failed ({mm_err}); retrying text-only...")
+                artifact = stream_file_blocks_with_fallbacks(
+                    design_model_candidates,
+                    [{"role": "user", "content": prompt}],
+                    label_prefix="visual_refiner:text",
+                    wall_timeout=90.0,
+                    require_entry_file=False,
+                    on_file_streamed=_on_refined_file if project_id else None,
+                )
+            else:
+                raise
         incoming_files = artifact.files_dict if hasattr(artifact, "files_dict") else {}
         if not incoming_files and isinstance(getattr(artifact, "files", None), dict):
             incoming_files = artifact.files

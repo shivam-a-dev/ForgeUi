@@ -12,11 +12,98 @@ the browser sandbox or committing files to the project repository:
 5. Surgical LLM patch fallback if a syntax error persists.
 """
 
+import colorsys
 import json
 import os
 import posixpath
 import re
 import subprocess
+
+_COLOR_TOKEN_NAMES = {
+    "background",
+    "foreground",
+    "card",
+    "card-foreground",
+    "border",
+    "muted",
+    "muted-foreground",
+    "accent",
+    "accent-foreground",
+    "primary",
+    "primary-foreground",
+    "secondary",
+    "secondary-foreground",
+    "destructive",
+    "destructive-foreground",
+    "ring",
+}
+
+
+def _color_value_to_rgb_triplet(raw_val: str) -> str | None:
+    """Convert hex (#rgb/#rrggbb), rgb(...), hsl(...), or bare HSL triplet to space-separated RGB triplet."""
+    val = raw_val.strip()
+    # Already a valid space-separated RGB triplet (e.g. "14 165 233")
+    if re.fullmatch(r"\d{1,3}\s+\d{1,3}\s+\d{1,3}", val):
+        return None  # no change needed
+
+    # Hex: #RGB or #RRGGBB
+    m_hex = re.fullmatch(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})", val)
+    if m_hex:
+        h = m_hex.group(1)
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        return f"{int(h[0:2], 16)} {int(h[2:4], 16)} {int(h[4:6], 16)}"
+
+    # rgb(r, g, b) / rgba(r, g, b, a) / rgb(r g b / a)
+    m_rgb = re.fullmatch(
+        r"rgba?\(\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})(?:\s*[,/]\s*[\d.%]+)?\s*\)",
+        val,
+        re.IGNORECASE,
+    )
+    if m_rgb:
+        r, g, b = (min(255, int(m_rgb.group(i))) for i in (1, 2, 3))
+        return f"{r} {g} {b}"
+
+    # hsl(h, s%, l%) / hsl(h s% l%) / bare shadcn HSL triplet "210 40% 96%"
+    m_hsl = re.fullmatch(
+        r"(?:hsla?\(\s*)?(\d+(?:\.\d+)?)(?:deg)?\s*[,\s]\s*(\d+(?:\.\d+)?)%\s*[,\s]\s*(\d+(?:\.\d+)?)%(?:\s*[,/]\s*[\d.%]+)?(?:\s*\))?",
+        val,
+        re.IGNORECASE,
+    )
+    if m_hsl:
+        h_deg = float(m_hsl.group(1)) % 360.0
+        s = max(0.0, min(100.0, float(m_hsl.group(2)))) / 100.0
+        l = max(0.0, min(100.0, float(m_hsl.group(3)))) / 100.0
+        r_f, g_f, b_f = colorsys.hls_to_rgb(h_deg / 360.0, l, s)
+        return f"{round(r_f * 255)} {round(g_f * 255)} {round(b_f * 255)}"
+
+    return None
+
+
+def normalize_css_tokens(css: str) -> tuple[str, list[str]]:
+    """Normalize known CSS color token values in src/index.css to space-separated RGB triplets for Tailwind."""
+    if not css or "--" not in css:
+        return css, []
+
+    repairs: list[str] = []
+
+    def _replace_decl(match: re.Match) -> str:
+        prefix, name, raw_val, suffix = match.group(1), match.group(2), match.group(3), match.group(4)
+        if name not in _COLOR_TOKEN_NAMES:
+            return match.group(0)
+        triplet = _color_value_to_rgb_triplet(raw_val)
+        if triplet:
+            repairs.append(f"--{name}: {raw_val.strip()} -> {triplet}")
+            return f"{prefix}--{name}: {triplet}{suffix}"
+        return match.group(0)
+
+    normalized = re.sub(
+        r"(^|[;{\s])--([a-z-]+)\s*:\s*([^;}\n]+)(;?)",
+        _replace_decl,
+        css,
+        flags=re.MULTILINE,
+    )
+    return normalized, repairs
 
 _LUCIDE_EXPORTS_CACHE: set[str] | None = None
 
@@ -604,7 +691,7 @@ export function cn(...inputs: any[]) {
 }
 """
 
-    # 2. Ensure src/index.css exists with baseline Tailwind tokens
+    # 2. Ensure src/index.css exists with baseline Tailwind tokens and normalize any custom color token syntax
     if "src/index.css" not in repaired_files:
         repaired_files["src/index.css"] = """@tailwind base;
 @tailwind components;
@@ -620,6 +707,17 @@ export function cn(...inputs: any[]) {
   --muted-foreground: 100 116 139;
   --accent: 238 242 255;
   --accent-foreground: 79 70 229;
+  --primary: 79 70 229;
+  --primary-foreground: 255 255 255;
+  --secondary: 241 245 249;
+  --secondary-foreground: 15 23 42;
+  --destructive: 239 68 68;
+  --destructive-foreground: 255 255 255;
+  --ring: 79 70 229;
+  --radius: 0.75rem;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-heading: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .dark {
@@ -632,8 +730,20 @@ export function cn(...inputs: any[]) {
   --muted-foreground: 148 163 184;
   --accent: 49 46 129;
   --accent-foreground: 129 140 248;
+  --primary: 99 102 241;
+  --primary-foreground: 255 255 255;
+  --secondary: 30 41 59;
+  --secondary-foreground: 248 250 252;
+  --destructive: 220 38 38;
+  --destructive-foreground: 248 250 252;
+  --ring: 99 102 241;
 }
 """
+    elif isinstance(repaired_files.get("src/index.css"), str):
+        norm_css, css_repairs = normalize_css_tokens(repaired_files["src/index.css"])
+        if css_repairs:
+            repaired_files["src/index.css"] = norm_css
+            issues.append(f"Normalized {len(css_repairs)} CSS token value(s) in src/index.css")
 
     # 3. Deterministic Heuristic Syntax Healing across all TSX/TS files
     for fpath, code in list(repaired_files.items()):
@@ -656,13 +766,20 @@ export function cn(...inputs: any[]) {
     if esm_repairs:
         issues.extend(esm_repairs)
 
-    # 4. Automated Dual-Theme Hygiene Sanitizer
-    has_theme_support = any(
-        isinstance(code, str) and ("dark:" in code or "isDark" in code or "classList.toggle('dark'" in code)
+    # 4. Automated Dual-Theme Hygiene Sanitizer (ONLY when an actual dark/light toggle exists in the app)
+    has_theme_toggle = any(
+        isinstance(code, str)
+        and (
+            "classList.toggle('dark'" in code
+            or 'classList.toggle("dark"' in code
+            or "classList.add('dark'" in code
+            or 'classList.add("dark"' in code
+            or bool(re.search(r"\bset(?:IsDark|DarkMode|Theme)\s*\(", code))
+        )
         for fp, code in repaired_files.items()
         if fp.endswith((".tsx", ".jsx"))
     )
-    if has_theme_support:
+    if has_theme_toggle:
         for fpath, code in list(repaired_files.items()):
             if isinstance(code, str) and fpath.endswith((".tsx", ".jsx")):
                 healed_code, theme_repairs = sanitize_dual_theme_classes(code, fpath)

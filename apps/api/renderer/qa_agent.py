@@ -7,6 +7,7 @@ rendered prototypes, reporting findings naturally without brittle regexes or man
 """
 
 import json
+import time
 from typing import Any
 
 from langchain_core.tools import tool
@@ -15,8 +16,9 @@ from models import reasoning_model
 from prompts import QA_AGENT_PROMPT
 from .browser_agent import BrowserAgent
 
-# Maximum tool-call iterations to cap cost and execution time
-MAX_QA_ITERATIONS = 10
+# Maximum tool-call iterations and wall-clock budget to keep QA fast and crisp
+MAX_QA_ITERATIONS = 6
+MAX_QA_WALL_SECONDS = 45.0
 
 
 def _build_qa_tools(agent: BrowserAgent) -> list:
@@ -117,6 +119,12 @@ def _build_qa_tools(agent: BrowserAgent) -> list:
             return f"Resize failed: {e}"
 
     @tool
+    def scroll_page(percent: int = 45) -> str:
+        """Scroll the page to a percentage of its scrollable height (0=top, 45=mid-page, 85=bottom) to test scroll-linked animations and below-the-fold sections."""
+        info = agent.scroll_page(percent=percent, wait_ms=550)
+        return json.dumps(info, indent=2)
+
+    @tool
     def finish_qa(
         issues_found: list[str],
         test_summary: str,
@@ -129,6 +137,7 @@ def _build_qa_tools(agent: BrowserAgent) -> list:
         take_screenshot,
         click_element,
         type_text,
+        scroll_page,
         inspect_page,
         get_visual_state,
         check_responsive,
@@ -188,11 +197,45 @@ def _execute_qa_agent(
 
 
     # A follow-up screenshots the changed screen after the agent opens it.
-    # A first build captures the new app on desktop and mobile.
+    # A first build captures the new app on desktop, mid-scroll (if vertically scrollable), and mobile.
     scoped_follow_up = "FOLLOW_UP_SCOPE:" in (user_request or "")
+    wants_scroll_check = any(
+        kw in (user_request or "").lower()
+        for kw in ("scroll", "dive", "parallax", "sticky", "float", "swim", "section")
+    )
     dom_reports = []
+    if not scoped_follow_up or wants_scroll_check:
+        initial_shot = agent.screenshot("initial_state")
+        # Deterministic pixel-sampling WCAG contrast audit on initial desktop viewport ($0 LLM cost)
+        try:
+            initial_contrast = agent.audit_pixel_contrast(initial_shot.get("b64", ""))
+            if initial_contrast.get("checked_count", 0) > 0:
+                dom_reports.append({
+                    "state": "baseline_desktop_contrast",
+                    "contrast_audit": initial_contrast,
+                })
+                if initial_contrast.get("severe_count", 0) > 0:
+                    print(f"[QAAgent] Desktop WCAG contrast audit flagged {initial_contrast['severe_count']} low-contrast element(s).")
+        except Exception as c_err:
+            print(f"[QAAgent] Desktop contrast audit note: {c_err}")
+
+        # Capture a real mid-scroll state when the page has vertical scroll depth
+        try:
+            scroll_info = agent.scroll_page(percent=45, wait_ms=650)
+            if scroll_info.get("maxScroll", 0) >= 250 and scroll_info.get("scrollY", 0) > 50:
+                mid_shot = agent.screenshot("scroll_mid_page")
+                mid_contrast = agent.audit_pixel_contrast(mid_shot.get("b64", ""))
+                dom_reports.append({
+                    "state": "baseline_scroll_45pct",
+                    "scroll_audit": scroll_info,
+                    "contrast_audit": mid_contrast,
+                })
+                if mid_contrast.get("severe_count", 0) > 0:
+                    print(f"[QAAgent] Mid-scroll WCAG contrast audit flagged {mid_contrast['severe_count']} low-contrast element(s).")
+            agent.scroll_page(percent=0, wait_ms=300)
+        except Exception as scroll_err:
+            print(f"[QAAgent] Baseline scroll capture note: {scroll_err}")
     if not scoped_follow_up:
-        agent.screenshot("initial_state")
         try:
             agent.page.set_viewport_size({"width": 375, "height": 812})
             agent.page.wait_for_timeout(400)
@@ -276,7 +319,11 @@ def _execute_qa_agent(
     print(f"[QAAgent] Starting QA audit for: '{user_request[:50]}' (max {MAX_QA_ITERATIONS} iterations)...")
 
     iteration_cap = 4 if scoped_follow_up else MAX_QA_ITERATIONS
+    qa_started_at = time.time()
     while iterations < iteration_cap and not qa_finished:
+        if time.time() - qa_started_at > MAX_QA_WALL_SECONDS:
+            print(f"[QAAgent] Wall-clock budget ({MAX_QA_WALL_SECONDS:.0f}s) reached at iteration {iterations}. Ending audit.")
+            break
         iterations += 1
 
         try:

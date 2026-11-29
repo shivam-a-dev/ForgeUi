@@ -10,11 +10,13 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
   const queryClient = useQueryClient();
   const [localProjectFiles, setLocalProjectFiles] = useState<string[]>([]);
   const [localSuggestions, setLocalSuggestions] = useState<string[]>([]);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
 
   // Reset local state on project switch
   useEffect(() => {
     setLocalProjectFiles([]);
     setLocalSuggestions([]);
+    setActiveTurnId(null);
   }, [projectId]);
 
   // Subscribe to the global Zustand generation store for live/in-flight streaming
@@ -24,7 +26,7 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
 
   // Scalable React Query cache for project history (Stale-While-Revalidate)
   const {
-    data: projectHistory,
+    data: rawProjectHistory,
     isLoading: isHistoryLoading,
   } = useQuery({
     queryKey: ['project-history', projectId],
@@ -33,6 +35,12 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
     staleTime: 5 * 60 * 1000, // 5 minutes fresh: instant navigation without refetching
     gcTime: 30 * 60 * 1000, // Retain in memory for 30 minutes
   });
+
+  // Guard against any single-render stale project mismatch during client transitions
+  const projectHistory =
+    rawProjectHistory && (!rawProjectHistory.project_id || rawProjectHistory.project_id === projectId)
+      ? rawProjectHistory
+      : undefined;
 
   // Only show loading spinner on initial cold load, never when switching back to cached projects
   const isLoadingHistory = isHistoryLoading && !projectHistory;
@@ -80,12 +88,17 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
         (!isGenerating && turn.status === 'working' && !turn.clarification);
 
       if (isFailed) {
+        const msgLooksLikeError =
+          msg.toLowerCase().startsWith('generation failed') ||
+          msg.toLowerCase().includes('consuming input failed') ||
+          msg.toLowerCase().includes('server closed the connection') ||
+          msg.toLowerCase().includes('rate limit');
         return {
           ...turn,
           status: 'error',
           assistantMessage: undefined,
           suggestions: [],
-          error: turn.error || (msg.length > 0 ? msg : 'Generation interrupted.'),
+          error: turn.error || (msgLooksLikeError ? msg : 'Generation was interrupted. Please retry.'),
         };
       }
       return turn;
@@ -135,9 +148,17 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
     // Only add sessionCompleted turns if they aren't already represented in history
     for (const st of sessionCompleted) {
       if (turnMap.has(st.id)) continue;
-      // Prevent duplicate by prompt if history already contains this prompt
+      // Never render synthetic reattach/clarification placeholders as standalone duplicate turns
+      const isSyntheticPlaceholder =
+        st.id.startsWith('turn-reattach-') ||
+        st.userPrompt === 'UI Generation Request' ||
+        st.userPrompt === 'Clarification';
+      if (isSyntheticPlaceholder && turns.length > 0) continue;
+      // Prevent duplicate by prompt or identical error on the latest turn
       const isAlreadyInHistory = turns.some(
-        (ht) => ht.userPrompt.trim() === st.userPrompt.trim()
+        (ht) =>
+          ht.userPrompt.trim() === st.userPrompt.trim() ||
+          (Boolean(st.error) && ht.error === st.error)
       );
       if (!isAlreadyInHistory) {
         turns.push(st);
@@ -159,6 +180,7 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
         turns[matchIdx] = {
           ...turns[matchIdx],
           ...live,
+          error: live.status === 'error' ? live.error : undefined,
           userPrompt: (live.userPrompt === 'Clarification' || live.userPrompt === 'UI Generation Request')
             ? turns[matchIdx].userPrompt
             : live.userPrompt,
@@ -184,11 +206,14 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
             steps: (turn.steps && turn.steps.length > 0) ? turn.steps : (prev.steps || []),
             clarification: turn.clarification ?? prev.clarification,
             answeredClarification: turn.answeredClarification ?? prev.answeredClarification,
-            status: (turn.status === 'error' || prev.status === 'error')
-              ? 'error'
-              : (isGenerating && (turn.status === 'working' || prev.status === 'working'))
-                ? 'working'
-                : (turn.status || prev.status),
+            status: (turn.status === 'completed' || prev.status === 'completed')
+              ? 'completed'
+              : (turn.status === 'error' || prev.status === 'error')
+                ? 'error'
+                : (isGenerating && (turn.status === 'working' || prev.status === 'working'))
+                  ? 'working'
+                  : (turn.status || prev.status),
+            error: (turn.status === 'completed' || prev.status === 'completed') ? undefined : (turn.error || prev.error),
           };
           continue;
         }
@@ -222,9 +247,6 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
     const fromHistory = projectHistory?.files || [];
     return Array.from(new Set([...fromHistory, ...localProjectFiles]));
   }, [projectHistory?.files, localProjectFiles]);
-
-  // Historical generation version tracking
-  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
 
   // If a specific historical turn is selected, find its code artifacts
   const selectedTurn = useMemo(() => {
@@ -366,21 +388,25 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
     async (
       turnId: string,
       userPrompt: string,
-      mode: 'plan' | 'build' = 'plan'
+      mode: 'plan' | 'build' = 'plan',
+      attachedFiles: string[] = []
     ) => {
       if (isGenerating || !projectId) return;
-      // 1. Remove the failed turn from local Zustand state so it disappears immediately
-      useGenerationStore.getState().removeTurn(projectId, turnId);
-      // 2. Remove from React Query history cache optimistically
+      // 1. Remove the failed turn from React Query history cache WITHOUT leaving stale top-level error fields
+      //    (otherwise when chat_turns becomes [], the legacy fallback resurrects the failed error turn!)
       queryClient.setQueryData(['project-history', projectId], (old: any) => {
         if (!old) return old;
+        const remainingTurns = (old.chat_turns || []).filter((t: any) => t.id !== turnId);
         return {
           ...old,
-          chat_turns: (old.chat_turns || []).filter((t: any) => t.id !== turnId),
+          chat_turns: remainingTurns,
+          ...(remainingTurns.length === 0
+            ? { status: 'working', error: null, user_request: null, events: [] }
+            : { status: 'working', error: null }),
         };
       });
-      // 3. Restart stream with the same turnId for clean idempotency
-      await streamService.startGeneration(projectId, userPrompt, [], mode, turnId);
+      // 2. Atomically replace the turn in Zustand and force-restart stream (zero empty-state flash to New Project)
+      await streamService.startGeneration(projectId, userPrompt, attachedFiles, mode, turnId, true);
     },
     [projectId, isGenerating, queryClient]
   );

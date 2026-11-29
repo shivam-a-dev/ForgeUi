@@ -75,6 +75,13 @@ export default function ChatWorkspace({
   const [isChatCollapsed, setIsChatCollapsed] = useState(false);
   const [isPreviewCollapsed, setIsPreviewCollapsed] = useState(false);
 
+  // Reset per-project UI state when switching projects
+  useEffect(() => {
+    setCurrentRoute('/');
+    setPreviewTab('preview');
+    setChatAttachedFiles([]);
+  }, [projectId]);
+
   // Keep currentRoute synchronized with available dynamic routes
   useEffect(() => {
     if (routes && routes.length > 0) {
@@ -102,11 +109,10 @@ export default function ChatWorkspace({
     viewMode,
   });
 
-  // Preview is only visible when actual code generation or preview artifacts exist
+  // Preview is only visible when actual code generation artifacts exist for this project
   const hasPreview = Boolean(
     reactCode ||
-    (generatedFiles && Object.keys(generatedFiles).length > 0) ||
-    screenshotUrl
+    (generatedFiles && Object.keys(generatedFiles).length > 0)
   );
 
   // New project hero is shown ONLY when not loading and confirmed empty
@@ -201,7 +207,7 @@ export default function ChatWorkspace({
                 activeTurnId={activeTurnId}
                 onSelectTurn={setActiveTurnId}
                 onSelectSuggestion={(text) => !isGenerating && streamGeneration(text, [], mode)}
-                onRetryTurn={(turnId, prompt) => !isGenerating && retryGeneration(turnId, prompt, mode)}
+                onRetryTurn={(turnId, prompt, attachedFiles) => !isGenerating && retryGeneration(turnId, prompt, mode, attachedFiles)}
                 onResumeGeneration={resumeGeneration}
                 onStopGeneration={stopGeneration}
                 onStreamGeneration={streamGeneration}

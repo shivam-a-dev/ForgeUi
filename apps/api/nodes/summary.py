@@ -160,6 +160,13 @@ def summary_node(state: ForgeState) -> dict:
     if was_stuck:
         summary_dict["suggestions"] = []
 
+    # Surface any unreadable reference URL warnings (e.g., login wall, CAPTCHA, timeout) clearly in the chat reply
+    url_warnings = [str(w).strip() for w in (state.get("url_reference_warnings") or []) if str(w).strip()]
+    if url_warnings:
+        warning_prefix = "\n".join(f"⚠️ {w}" for w in url_warnings)
+        existing_msg = str(summary_dict.get("message") or "").strip()
+        summary_dict["message"] = f"{warning_prefix}\n\n{existing_msg}" if existing_msg else warning_prefix
+
     return {
         "summary": summary_dict,
         "status": "completed"

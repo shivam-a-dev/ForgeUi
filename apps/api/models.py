@@ -8,7 +8,30 @@ from config import get_settings
 settings = get_settings()
 
 
-def build_chat_model(model_name: str, temperature: float = 0.0, timeout: int = 120):
+def _default_openrouter_extra_body(model_slug: str) -> dict | None:
+    """
+    Caps or disables hidden reasoning tokens on OpenRouter thinking models so output budgets
+    and latency go toward actual code/JSON instead of burning 10k+ hidden reasoning tokens.
+    """
+    lower = model_slug.lower()
+    if "deepseek" in lower or "gpt-6" in lower:
+        return {"reasoning": {"enabled": False}}
+    if "glm-5" in lower or "z-ai/glm" in lower:
+        # GLM-5.3 Flash requires reasoning to stay enabled; cap it at 512 tokens
+        return {"reasoning": {"max_tokens": 512}}
+    if "gemini-4" in lower:
+        return {"reasoning": {"effort": "low"}}
+    return None
+
+
+def build_chat_model(
+    model_name: str,
+    temperature: float = 0.0,
+    timeout: int = 120,
+    max_retries: int = 2,
+    max_tokens: int | None = None,
+    extra_body: dict | None = None,
+):
     """
     Universal factory that instantiates any LLM provider by model name or prefix.
     Allows seamlessly replacing models later via environment variables (e.g. CODER_MODEL, CRITIC_MODEL)
@@ -86,14 +109,20 @@ def build_chat_model(model_name: str, temperature: float = 0.0, timeout: int = 1
             settings.openrouter_api_key.get_secret_value()
             if settings.openrouter_api_key else os.getenv("OPENROUTER_API_KEY")
         )
-        return ChatOpenAI(
+        kwargs: dict = dict(
             model=target_model,
             api_key=openrouter_key,
             base_url="https://openrouter.ai/api/v1",
             temperature=temperature,
             timeout=timeout,
-            max_retries=2,
+            max_retries=max_retries,
         )
+        effective_extra = extra_body if extra_body is not None else _default_openrouter_extra_body(target_model)
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        if effective_extra:
+            kwargs["extra_body"] = effective_extra
+        return ChatOpenAI(**kwargs)
 
     # 4. Google Gemini
     if "gemini" in clean_lower:
@@ -137,105 +166,127 @@ def build_chat_model(model_name: str, temperature: float = 0.0, timeout: int = 1
     )
 
 
-# 1. Fast & Cheap (For Guardrail & Summary) - Mistral Tiny with Gemini Lite Fallback
+# ── Ranked Ultra-Cheap Native-Vision OpenRouter Stack (UI & Code Quality Critical) ──
+# 1. GLM-5.3 Flash       — tuned for landing pages, visual fidelity & screenshot-to-code (~$0.036/$0.08-0.50 per M)
+# 2. DeepSeek V4.1 Flash — fast fallback with strong React/TS reliability (~$0.05/$0.20 per M)
+# 3. GPT-6 Luna          — rock-solid structured output fallback (~$0.10/$0.50 per M)
+# Note: Avoid `:floor` routing — it pins to congested slow providers that stall 95s+ mid-stream.
+or_glm_flash = build_chat_model(
+    "openrouter/z-ai/glm-5.3-flash",
+    timeout=90,
+    max_retries=0,
+    max_tokens=24576,
+    extra_body={"reasoning": {"max_tokens": 512}},
+)
+or_glm_svg_craft = build_chat_model(
+    "openrouter/z-ai/glm-5.3-flash",
+    timeout=60,
+    max_retries=0,
+    max_tokens=6144,
+    extra_body={"reasoning": {"max_tokens": 1024}},
+)
+or_deepseek_flash = build_chat_model(
+    "openrouter/deepseek/deepseek-v4.1-flash",
+    timeout=90,
+    max_retries=0,
+    max_tokens=24576,
+)
+or_gpt_luna = build_chat_model(
+    "openrouter/openai/gpt-6-luna",
+    timeout=60,
+    max_retries=0,
+    max_tokens=24576,
+)
+
+openrouter_ranked_stack = [or_glm_flash, or_deepseek_flash, or_gpt_luna]
+svg_craft_model_candidates = [or_glm_svg_craft, or_deepseek_flash, or_gpt_luna]
+
+# 1. Fast & Cheap Utility Stack (Guardrail, Title, Summary, Clarify, Text Router)
+# Uses FREE Google Gemini Flash Lite first (zero impact on UI quality), failing over immediately on 503/429.
 fast_gemini = ChatGoogleGenerativeAI(
     model="gemini-flash-lite-latest",
     api_key=settings.gemini_api_key.get_secret_value(),
     timeout=20,
-    max_retries=1,
-)
-
-fast_mistral = ChatMistralAI(
-    model="mistral-tiny",
-    api_key=settings.mistral_api_key.get_secret_value(),
-    temperature=0,
-    timeout=15,
-    max_retries=2,
+    max_retries=0,
 )
 
 fast_override = getattr(settings, "fast_model_name", None) or os.getenv("FAST_MODEL")
 if fast_override:
     try:
-        fast_model = build_chat_model(fast_override, timeout=20).with_fallbacks([fast_mistral, fast_gemini])
+        fast_model = build_chat_model(fast_override, timeout=20, max_retries=0).with_fallbacks(
+            [fast_gemini, or_deepseek_flash, or_gpt_luna]
+        )
         print(f"[models] Custom fast model configured: {fast_override}")
     except Exception as e:
         print(f"[models] Error configuring custom fast model {fast_override}: {e}. Using default.")
-        fast_model = fast_mistral.with_fallbacks([fast_gemini])
+        fast_model = fast_gemini.with_fallbacks([or_deepseek_flash, or_gpt_luna])
 else:
-    fast_model = fast_mistral.with_fallbacks([fast_gemini])
+    fast_model = fast_gemini.with_fallbacks([or_deepseek_flash, or_gpt_luna])
 
-# 2. High Reasoning with Top-to-Bottom Cascading Fallback:
-# Primary is the reliable, high-quota free-tier model (gemini-flash-lite-latest).
-# Followed by budget and stronger models, plus Codestral as cross-provider safety net.
-GEMINI_MODELS = [
-    "gemini-flash-lite-latest",  # Fast, highly reliable on free tier
-    "gemini-3.5-flash-lite",     # Budget fallback
-    "gemini-3.1-flash-lite",     # Stable fallback
-    "gemini-3.5-flash",          # Higher reasoning fallback
-    "gemini-3.8-flash",          # Highest reasoning fallback
-    "gemini-flash-latest",       # General flash fallback
-]
-
-gemini_instances = [
-    ChatGoogleGenerativeAI(
-        model=m_name,
-        api_key=settings.gemini_api_key.get_secret_value(),
-        timeout=120,
-        max_retries=1,
-    )
-    for m_name in GEMINI_MODELS
-]
-
-# Codestral as final cross-provider fallback
-mistral_fallback = ChatMistralAI(
-    model="codestral-latest",
-    api_key=settings.mistral_api_key.get_secret_value(),
-    temperature=0,
-    timeout=90,
-    max_retries=1,
+# 2. Free-First Utility Reasoning Stack (syntax_fixer, ast_validator, qa_agent, content_inventory, micro-patches)
+# Drops flaky Gemini 3.5 models; uses free gemini-flash-lite-latest first with instant OpenRouter failover.
+gemini_primary = ChatGoogleGenerativeAI(
+    model="gemini-flash-lite-latest",
+    api_key=settings.gemini_api_key.get_secret_value(),
+    timeout=45,
+    max_retries=0,
 )
+gemini_lite = gemini_primary
 
-# Primary model backed by full cascade including cross-provider Codestral
-gemini_primary = gemini_instances[0]   # gemini-flash-lite-latest
-gemini_lite = gemini_instances[1]      # gemini-3.5-flash-lite (for workers)
+reasoning_model_candidates = [gemini_primary] + openrouter_ranked_stack
+reasoning_model = gemini_primary.with_fallbacks(openrouter_ranked_stack)
 
-default_coder_fallbacks = gemini_instances[1:] + [mistral_fallback]
+# 3. High-Quality Design & Blueprint Stack (planner, synthesize, visual_refiner)
+# Runs directly on the ranked OpenRouter stack for consistent architecture & polish (~$0.001/call).
+design_model_candidates = list(openrouter_ranked_stack)
+design_model = or_glm_flash.with_fallbacks([or_deepseek_flash, or_gpt_luna])
 
-# Check for custom coder model override (e.g. CODER_MODEL=claude-3-7-sonnet or gpt-4o)
-coder_override = getattr(settings, "coder_model", None) or os.getenv("CODER_MODEL")
+# 4. Primary Codegen Stack (generate_code) — NO Gemini Direct in codegen
+coder_override = (getattr(settings, "coder_model", None) or os.getenv("CODER_MODEL") or "").strip()
 if coder_override:
     try:
-        custom_coder = build_chat_model(coder_override, timeout=120)
-        reasoning_model = custom_coder.with_fallbacks([gemini_primary] + default_coder_fallbacks)
-        print(f"[models] Custom primary coder model active: {coder_override}")
+        frontier_coder_primary = build_chat_model(
+            coder_override,
+            timeout=90,
+            max_retries=0,
+            max_tokens=24576,
+        )
+        primary_slug = coder_override.replace("openrouter/", "").strip().lower()
+        coder_fallback_models = [
+            m for m in openrouter_ranked_stack
+            if (getattr(m, "model_name", "") or "").strip().lower() != primary_slug
+        ]
+        coder_model = frontier_coder_primary.with_fallbacks(coder_fallback_models)
+        print(f"[models] Primary codegen model active: {coder_override} (fallbacks: {[m.model_name for m in coder_fallback_models]})")
     except Exception as e:
-        print(f"[models] Failed to load custom coder {coder_override}: {e}. Falling back to default cascade.")
-        reasoning_model = gemini_primary.with_fallbacks(default_coder_fallbacks)
+        print(f"[models] Failed to load custom coder {coder_override}: {e}. Using ranked OpenRouter stack.")
+        frontier_coder_primary = or_glm_flash
+        coder_fallback_models = [or_deepseek_flash, or_gpt_luna]
+        coder_model = frontier_coder_primary.with_fallbacks(coder_fallback_models)
 else:
-    reasoning_model = gemini_primary.with_fallbacks(default_coder_fallbacks)
+    frontier_coder_primary = or_glm_flash
+    coder_fallback_models = [or_deepseek_flash, or_gpt_luna]
+    coder_model = frontier_coder_primary.with_fallbacks(coder_fallback_models)
 
-# Vision review: checks for custom override (e.g. CRITIC_MODEL=claude-3-5-sonnet or gpt-4o)
+coder_model_candidates = [frontier_coder_primary, *coder_fallback_models]
+
+# 5. Vision Review & Multimodal Planning/Synthesis (visual_critic, multimodal planner/synthesize/router)
+# Runs directly on the native-vision ranked OpenRouter stack (eliminates Google Gemini 503 failures).
 critic_override = getattr(settings, "critic_model", None) or os.getenv("CRITIC_MODEL")
 if critic_override:
     try:
-        custom_critic = build_chat_model(critic_override, timeout=90)
-        critic_vision_model = custom_critic.with_fallbacks(gemini_instances[3:] + gemini_instances[:3])
+        custom_critic = build_chat_model(critic_override, timeout=90, max_retries=0, max_tokens=4096)
+        critic_vision_model = custom_critic.with_fallbacks(openrouter_ranked_stack)
         print(f"[models] Custom critic vision model active: {critic_override}")
     except Exception as e:
-        print(f"[models] Failed to load custom critic {critic_override}: {e}. Falling back to default cascade.")
-        critic_vision_model = gemini_instances[3].with_fallbacks(gemini_instances[4:] + gemini_instances[:3])
+        print(f"[models] Failed to load custom critic {critic_override}: {e}. Using ranked OpenRouter stack.")
+        critic_vision_model = or_glm_flash.with_fallbacks([or_deepseek_flash, or_gpt_luna])
 else:
-    critic_vision_model = gemini_instances[3].with_fallbacks(gemini_instances[4:] + gemini_instances[:3])
+    critic_vision_model = or_glm_flash.with_fallbacks([or_deepseek_flash, or_gpt_luna])
 
-# 3. Tool-Calling Workers (Document Analysis & Specialist Tasks)
-worker_mistral = ChatMistralAI(
-    model="codestral-latest",
-    api_key=settings.mistral_api_key.get_secret_value(),
-    temperature=0,
-    timeout=25,
-    max_retries=1,
-)
-worker_model = gemini_lite.with_fallbacks(gemini_instances[2:] + [worker_mistral])
+# 6. Parallel Specialist Workers (Product / Research / Design)
+# Free Gemini Lite first, instant failover to DeepSeek V4.1 Flash -> GPT-6 Luna on 503/429.
+worker_model = gemini_lite.with_fallbacks([or_deepseek_flash, or_gpt_luna])
 
 from openai import AsyncOpenAI
 from groq import AsyncGroq

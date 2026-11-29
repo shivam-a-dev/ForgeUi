@@ -7,6 +7,7 @@ import { Tooltip } from '@/components/ui/tooltip';
 import AgentTimeline from '@/components/chat/AgentTimeline';
 import ChatInput from '@/components/chat/ChatInput';
 import { useGenerationStore } from '@/store/generationStore';
+import { getActiveClarificationCategory } from '@/lib/projectUtils';
 import { cn } from 'cn';
 
 interface WorkspaceChatPanelProps {
@@ -29,7 +30,7 @@ interface WorkspaceChatPanelProps {
   activeTurnId?: string | null;
   onSelectTurn: (turnId: string | null) => void;
   onSelectSuggestion: (text: string) => void;
-  onRetryTurn: (turnId: string, prompt: string) => void;
+  onRetryTurn: (turnId: string, prompt: string, attachedFiles?: string[]) => void;
   onResumeGeneration: (...args: any[]) => void;
   onStopGeneration: () => void;
   onStreamGeneration: (prompt: string, files?: any[], mode?: 'plan' | 'build') => void;
@@ -68,15 +69,8 @@ export function WorkspaceChatPanel({
 }: WorkspaceChatPanelProps) {
   const handleChatSend = (prompt: string, files?: any[], sendMode?: 'plan' | 'build') => {
     const currentRun = useGenerationStore.getState().runs[projectId];
-    const latestTurn = chatTurns[chatTurns.length - 1];
-    const isAwaiting =
-      currentRun?.liveTurn?.status === 'awaiting_input' ||
-      Boolean(currentRun?.clarification) ||
-      latestTurn?.status === 'awaiting_input' ||
-      Boolean(latestTurn?.clarification);
-
+    const { isAwaiting, category } = getActiveClarificationCategory(currentRun, chatTurns);
     if (isAwaiting) {
-      const category = currentRun?.clarification?.category || latestTurn?.clarification?.category;
       onResumeGeneration(prompt, 'answer', category);
     } else {
       onStreamGeneration(prompt, files, sendMode || mode);

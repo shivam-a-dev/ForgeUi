@@ -178,6 +178,8 @@ export function WorkspacePreviewPanel({
         {previewTab === 'preview' ? (
           generatedFiles || reactCode ? (
             <SandpackPreview
+              key={`${projectId}:${activeTurnId || 'latest'}`}
+              projectId={projectId}
               reactCode={reactCode || ''}
               generatedFiles={generatedFiles}
               generatedDependencies={generatedDependencies}
