@@ -29,6 +29,7 @@ const nodeTitleMap: Record<string, string> = {
   generate_code: 'Production React Code Generation',
   render_ui: 'Live Canvas Preview Rendering',
   syntax_fixer: 'Syntax Fixer',
+  visual_refiner: 'Visual Polish & Refinement',
   visual_critic: 'Visual Verification & Quality Audit',
   summary: 'Prototype Finalized',
 };

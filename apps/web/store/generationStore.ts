@@ -34,6 +34,7 @@ interface GenerationStoreState {
   failRun: (projectId: string, errorMessage: string) => void;
   stopRun: (projectId: string) => void;
   removeTurn: (projectId: string, turnId: string) => void;
+  applyRestoredVersion: (projectId: string, artifacts: { reactCode?: string | null; generatedFiles?: Record<string, string> | null; generatedDependencies?: Record<string, string> | null; routes?: RouteOption[] | null; screenshotUrl?: string | null }) => void;
   clearRun: (projectId: string) => void;
 }
 
@@ -257,11 +258,14 @@ export const useGenerationStore = create<GenerationStoreState>((set, get) => ({
     const current = state.runs[projectId];
     if (!current) return state;
 
+    const nowIso = new Date().toISOString();
     const completedTurn: ChatTurn | null = current.liveTurn ? {
       ...current.liveTurn,
       status: 'completed',
       assistantMessage: summaryMessage || current.liveTurn.assistantMessage || "UI prototype generated successfully.",
       suggestions: suggestions && suggestions.length > 0 ? suggestions : current.liveTurn.suggestions,
+      assistantCreatedAt: nowIso,
+      created_at: nowIso,
     } : null;
 
     const isSyntheticReattach = Boolean(current.liveTurn?.id.startsWith('turn-reattach-'));
@@ -365,6 +369,29 @@ export const useGenerationStore = create<GenerationStoreState>((set, get) => ({
           ...current,
           completedTurns: (current.completedTurns || []).filter((t) => t.id !== turnId),
           liveTurn: current.liveTurn?.id === turnId ? null : current.liveTurn,
+        },
+      },
+    };
+  }),
+
+  applyRestoredVersion: (projectId: string, artifacts) => set((state) => {
+    const current = state.runs[projectId] || { ...DEFAULT_RUN };
+    return {
+      runs: {
+        ...state.runs,
+        [projectId]: {
+          ...current,
+          isGenerating: false,
+          liveTurn: null,
+          completedTurns: [],
+          reactCode: artifacts.reactCode ?? null,
+          generatedFiles: artifacts.generatedFiles ?? null,
+          generatedDependencies: artifacts.generatedDependencies ?? {},
+          routes: artifacts.routes ?? null,
+          screenshotUrl: artifacts.screenshotUrl ?? null,
+          suggestions: [],
+          clarification: null,
+          error: null,
         },
       },
     };

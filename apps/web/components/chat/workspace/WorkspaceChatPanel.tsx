@@ -29,6 +29,9 @@ interface WorkspaceChatPanelProps {
   onModeChange: (mode: 'plan' | 'build') => void;
   activeTurnId?: string | null;
   onSelectTurn: (turnId: string | null) => void;
+  onRestoreVersion?: (turnId?: string) => void;
+  onEditTurn?: (turnId: string, editedPrompt: string, attachedFiles?: string[]) => Promise<void> | void;
+  isRestoring?: boolean;
   onSelectSuggestion: (text: string) => void;
   onRetryTurn: (turnId: string, prompt: string, attachedFiles?: string[]) => void;
   onResumeGeneration: (...args: any[]) => void;
@@ -58,6 +61,9 @@ export function WorkspaceChatPanel({
   onModeChange,
   activeTurnId,
   onSelectTurn,
+  onRestoreVersion,
+  onEditTurn,
+  isRestoring,
   onSelectSuggestion,
   onRetryTurn,
   onResumeGeneration,
@@ -153,6 +159,9 @@ export function WorkspaceChatPanel({
           onStop={onStopGeneration}
           activeTurnId={activeTurnId}
           onSelectTurn={onSelectTurn}
+          onRestoreVersion={onRestoreVersion}
+          onEditTurn={onEditTurn}
+          isRestoring={isRestoring}
         />
       </div>
 

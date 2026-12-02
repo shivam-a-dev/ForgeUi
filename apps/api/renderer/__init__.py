@@ -61,6 +61,7 @@ def _detect_dependencies(files: dict, base_deps: dict | None = None) -> dict:
     deps = dict(base_deps or {})
     known_packages = {
         "recharts": "^2.12.0",
+        "react-is": "^18.2.0",
         "@tanstack/react-table": "^8.20.0",
         "framer-motion": "^11.0.0",
         "lucide-react": "^0.460.0",
@@ -88,6 +89,8 @@ def _detect_dependencies(files: dict, base_deps: dict | None = None) -> dict:
             if pkg_name in skip_packages or pkg_name in deps:
                 continue
             deps[pkg_name] = known_packages.get(pkg_name, "latest")
+    if "recharts" in deps and "react-is" not in deps:
+        deps["react-is"] = "^18.2.0"
     return deps
 
 
@@ -191,13 +194,14 @@ def render_react_to_screenshot(
     provider = get_sandbox_provider(project_id=project_id, output_dir="output")
 
     evidence = None
+    vite_compile_error = None
     # ── 1. Execute via Configured Sandbox Provider ─────────────────
     try:
         with provider as sandbox:
             sandbox.write_files(files, generated_dependencies)
             sandbox.start()
             evidence = sandbox.audit(
-                max_clicks=5,
+                max_clicks=6,
                 user_request=user_request,
                 blueprint=blueprint,
                 repair_instructions=repair_instructions,
@@ -205,10 +209,23 @@ def render_react_to_screenshot(
                 verification_contract=verification_contract,
             )
     except Exception as sandbox_err:
-        print(
-            f"[renderer] Primary sandbox '{type(provider).__name__}' failed: {sandbox_err}. "
-            f"Falling back to FallbackHtmlSandboxProvider."
-        )
+        err_msg = str(sandbox_err)
+        if "Vite compile error:" in err_msg:
+            # Real TypeScript/Vite build error: surface immediately to syntax_fixer (never mask with FallbackHtml!)
+            vite_compile_error = err_msg.replace("Vite compile error:", "").strip()
+            print(f"[renderer] Vite compile error detected: {vite_compile_error[:240]}")
+            evidence = {
+                "render_error": vite_compile_error,
+                "screenshots": [],
+                "dom_reports": [],
+                "console_errors": [vite_compile_error],
+                "nav_links_found": 0,
+            }
+        else:
+            print(
+                f"[renderer] Primary sandbox '{type(provider).__name__}' failed: {sandbox_err}. "
+                f"Falling back to FallbackHtmlSandboxProvider."
+            )
 
     # ── 2. Fallback to Local In-Memory HTML Sandbox ────────────────
     # Check if primary sandbox failed completely or returned a harness/bundler error

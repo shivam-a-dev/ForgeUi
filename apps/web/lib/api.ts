@@ -1,5 +1,5 @@
 import { apiClient } from './apiClient';
-import { Project, ProjectHistory, ProjectFileDetail, ProjectCollection } from './types';
+import { Project, ProjectHistory, ProjectFileDetail, ProjectCollection, RestoreVersionResponse, PrepareEditResponse } from './types';
 
 
 
@@ -231,4 +231,24 @@ export async function removeFileFromCollection(projectId: string, collectionId: 
     console.error(`[API Error] removeFileFromCollection failed:`, error);
     return false;
   }
+}
+
+export async function restoreProjectVersion(
+  projectId: string,
+  turnId?: string
+): Promise<RestoreVersionResponse> {
+  return await apiClient<RestoreVersionResponse>(`/projects/${projectId}/restore`, {
+    method: 'POST',
+    body: JSON.stringify(turnId ? { turn_id: turnId } : {}),
+  });
+}
+
+export async function prepareEditTurn(
+  projectId: string,
+  turnId: string
+): Promise<PrepareEditResponse> {
+  return await apiClient<PrepareEditResponse>(`/projects/${projectId}/prepare-edit`, {
+    method: 'POST',
+    body: JSON.stringify({ turn_id: turnId }),
+  });
 }

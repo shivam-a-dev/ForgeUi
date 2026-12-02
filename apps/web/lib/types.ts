@@ -62,6 +62,8 @@ export interface ProjectHistory {
   files?: string[];
   chat_turns?: ChatTurn[];
   versions?: ProjectVersion[];
+  active_version?: number | null;
+  active_version_turn_id?: string | null;
   error?: string | null;
 }
 
@@ -83,7 +85,42 @@ export interface ChatTurn {
   routes?: RouteOption[];
   screenshot_url?: string | null;
   created_at?: string;
+  userCreatedAt?: string | null;
+  assistantCreatedAt?: string | null;
   version?: number;
+  isRestore?: boolean;
+  isReverted?: boolean;
+  restoredFromVersion?: number;
+  restoredFromTurnId?: string;
+  previousVersion?: number;
+  previousTurnId?: string;
+}
+
+export interface RestoreVersionResponse {
+  project_id: string;
+  turn_id: string;
+  version: number;
+  restored_from_version: number;
+  restored_from_turn_id: string;
+  previous_version: number;
+  previous_turn_id: string;
+  generated_files: Record<string, string>;
+  react_code?: string | null;
+  generated_dependencies?: Record<string, string>;
+  routes?: RouteOption[];
+  screenshot_url?: string | null;
+}
+
+export interface PrepareEditResponse {
+  project_id: string;
+  mode: 'restored_before' | 'reset_fresh';
+  restored_from_version: number | null;
+  restored_from_turn_id: string | null;
+  generated_files?: Record<string, string> | null;
+  react_code?: string | null;
+  generated_dependencies?: Record<string, string>;
+  routes?: RouteOption[];
+  screenshot_url?: string | null;
 }
 
 export interface ProjectFileDetail {

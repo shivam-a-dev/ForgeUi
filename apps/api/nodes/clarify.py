@@ -18,7 +18,7 @@ scope_evaluator = gemini_primary.with_structured_output(ScopeEvaluation).with_fa
     fast_model.with_structured_output(ScopeEvaluation)
 ])
 
-MAX_CLARIFICATION_ROUNDS = 3
+MAX_CLARIFICATION_ROUNDS = 1
 
 
 def clarify_node(state: ForgeState) -> Command:
@@ -34,11 +34,22 @@ def clarify_node(state: ForgeState) -> Command:
     existing_code = state.get("react_code")
     existing_files = state.get("generated_files")
 
+    # Direct Build mode: start building immediately without interrupting the user
+    if state.get("mode") == "build":
+        print("[clarify_node] Build mode active — proceeding directly to router.")
+        return _handoff_to_router(user_request, list(state.get("clarifications") or []))
+
     has_existing_app = bool(
         existing_code
         or existing_files
         or (existing_bp and isinstance(existing_bp, dict) and (existing_bp.get("product_summary") or existing_bp.get("pages")))
     )
+
+    # Never interrupt follow-up edits on an existing app or requests with visual references
+    attached_images = state.get("attached_images") or []
+    if has_existing_app or attached_images:
+        print("[clarify_node] Existing app or visual reference attached — proceeding directly to router.")
+        return _handoff_to_router(user_request, list(state.get("clarifications") or []))
 
     clarifications = list(state.get("clarifications") or [])
     round_count = len(clarifications)
@@ -107,10 +118,10 @@ def clarify_node(state: ForgeState) -> Command:
         print(f"[clarify_node] Scope is clear. Proceeding to router.")
         return _handoff_to_router(user_request, clarifications)
 
-    # Ambiguous scope: hand off to clarify_input for human-in-the-loop interruption
+    # Quick pre-build design card (1 round max): hand off to clarify_input
     c_round = evaluation.clarification_round
     c_round.round = round_count + 1
-    c_round.total_estimated_rounds = min(MAX_CLARIFICATION_ROUNDS, round_count + 2)
+    c_round.total_estimated_rounds = MAX_CLARIFICATION_ROUNDS
     interrupt_payload = c_round.model_dump()
 
     print(f"[clarify_node] Scope needs clarification (Round {c_round.round}). Handing off to clarify_input: {c_round.question}")
@@ -148,7 +159,22 @@ def clarify_input_node(state: ForgeState) -> Command:
         ans_text = str(user_response)
 
     if is_skip:
-        print(f"[clarify_input_node] User skipped clarification questions. Proceeding directly to router.")
+        suggestions = clarification_data.get("suggestions") or []
+        top_opt = suggestions[0] if suggestions and isinstance(suggestions[0], dict) else None
+        if top_opt:
+            top_title = top_opt.get("title") or ""
+            top_desc = top_opt.get("description") or ""
+            top_answer = f"{top_title}: {top_desc}".strip(": ")
+            if top_answer:
+                clarifications.append({
+                    "round": clarification_data.get("round", len(clarifications) + 1),
+                    "category": clarification_data.get("category", "style"),
+                    "question": clarification_data.get("question", ""),
+                    "answer": top_answer,
+                })
+                print(f"[clarify_input_node] User skipped — automatically applying #1 recommended design direction: {top_title}")
+        else:
+            print("[clarify_input_node] User skipped clarification questions. Proceeding directly to router.")
         return _handoff_to_router(user_request, clarifications)
 
     clarifications.append({

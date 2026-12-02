@@ -38,7 +38,7 @@ Return your multi-file project using raw, unescaped `<forge_file>` tags preceded
 RULES FOR THIS FORMAT:
 1. Output ONLY `<forge_meta>` and `<forge_file>` blocks — NO conversational preamble, summary prose, or markdown fences outside the tags.
 2. Emit `<forge_meta>` FIRST, then `src/index.css`, then supporting data/components, then `src/App.tsx` (ensuring every file is complete and closed with `</forge_file>`).
-3. Keep the architecture crisp and cohesive (typically 5–8 focused files total — avoid duplicating sections into redundant extra view files). NEVER omit `src/App.tsx`.
+3. Keep the architecture well-structured, rich, and complete (typically 6–10 modular files with thorough, domain-authentic datasets and polished UI components) and ALWAYS finish cleanly with `src/App.tsx`. NEVER omit `src/App.tsx`.
 4. Write RAW TypeScript/TSX/CSS directly inside `<forge_file path="...">...</forge_file>` — NO JSON escaping, NO markdown triple-backtick fences inside the tags.
 5. Keep `src/App.tsx` and every component clean, complete, and production-ready without placeholder comments.
 """
@@ -169,12 +169,13 @@ def stream_file_blocks_to_artifact(
     messages: Any,
     label: str = "codegen",
     wall_timeout: float = 140.0,
+    first_token_timeout: float = 20.0,
     require_entry_file: bool = True,
     on_file_streamed: Any = None,
 ) -> MultiFileArtifact:
     """
-    Streams response chunks from `model` with a hard wall-clock deadline (`wall_timeout`),
-    avoiding httpx socket-only stalls and LengthFinishReasonError JSON crashes.
+    Streams response chunks from `model` with a hard wall-clock deadline (`wall_timeout`)
+    and a fast first-visible-token timeout (`first_token_timeout`) to avoid silent reasoning stalls.
     """
     t0 = time.time()
     chunks: list[str] = []
@@ -198,6 +199,10 @@ def stream_file_blocks_to_artifact(
                         on_file_streamed(latest_path, seen_files, elapsed)
                     except Exception:
                         pass
+        elif not accumulated and (time.time() - t0 > first_token_timeout):
+            raise TimeoutError(
+                f"{label} produced 0 visible chars within {first_token_timeout:.0f}s (provider/reasoning stall)."
+            )
         if time.time() - t0 > wall_timeout:
             has_app = any(_normalize_path(m.group(1)).endswith(("App.tsx", "App.jsx")) for m in _FILE_RE.finditer(accumulated))
             if seen_files > 0 and (not require_entry_file or has_app):
@@ -214,7 +219,10 @@ def stream_file_blocks_to_artifact(
     raw_text = "".join(chunks)
     artifact = parse_file_blocks_to_artifact(raw_text)
     if require_entry_file and not any(f.path.endswith(("App.tsx", "App.jsx")) for f in artifact.files):
-        print(f"[{label}] WARNING: Stream finished without src/App.tsx ({len(artifact.files)} files, {len(raw_text)} chars).")
+        raise ValueError(
+            f"{label} truncated before emitting src/App.tsx "
+            f"({len(artifact.files)} files, {len(raw_text)} chars)."
+        )
     print(f"[{label}] Parsed {len(artifact.files)} file(s) ({len(raw_text)} raw chars) in {time.time() - t0:.1f}s.")
     return artifact
 

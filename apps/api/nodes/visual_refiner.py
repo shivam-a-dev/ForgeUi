@@ -62,7 +62,7 @@ CORE DESIGN & REFINEMENT DIRECTIVES:
    - Ensure header elements, inputs, and action buttons have distinct spacing (`gap-3 sm:gap-4`) and never collide.
 3. RESPONSIVE DESIGN (375px Mobile & 1280px Desktop):
    - Replace fixed column layouts with responsive stacks: `grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3` or `flex flex-col md:flex-row`.
-   - Prevent horizontal scrolling: ensure no element exceeds viewport width (use `max-w-full`, `overflow-x-hidden`).
+   - Prevent horizontal scrolling: ensure no element exceeds viewport width (use `max-w-full`, `overflow-x-clip`).
    - If mobile navigation or drawer is mentioned, ensure the toggle button opens a clean slide-over drawer with backdrop overlay.
 4. ZERO SYNTAX CORRUPTION:
    - Return COMPLETE, working TypeScript/TSX code for the modified files.
@@ -161,10 +161,52 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
     critique = state.get("critique") or {}
     issues = critique.get("issues", []) if isinstance(critique, dict) else []
     repair_instructions = critique.get("repair_instructions", "") if isinstance(critique, dict) else ""
+    repair_tickets = critique.get("repair_tickets", []) if isinstance(critique, dict) else []
     blueprint = state.get("blueprint") or {}
     bp_str = json.dumps(blueprint, indent=2) if blueprint else "No blueprint provided"
     user_request = state.get("sanitized_request") or state.get("user_request", "")
     palette_theme = blueprint.get("palette_theme") or "Modern Responsive Theme"
+    static_audit = state.get("static_audit") or {}
+
+    # ── Mode A: Targeted Missing-Page / Dead-Link Recovery (0 full rewrite!) ──
+    mvp_pages = blueprint.get("mvp_pages") or []
+    missing_from_audit = ((static_audit.get("mvp_coverage") or {}).get("missing_pages") or [])
+    missing_ticket_paths = {
+        t.get("file_path") for t in repair_tickets
+        if isinstance(t, dict) and t.get("ticket_type") == "missing_page" and t.get("file_path")
+    }
+    pages_to_build = []
+    seen_build_paths: set[str] = set()
+    for mp in missing_from_audit:
+        fp = mp.get("file_path")
+        if fp and fp not in seen_build_paths:
+            pages_to_build.append(mp)
+            seen_build_paths.add(fp)
+    for mp in mvp_pages:
+        fp = mp.get("file_path")
+        if fp and fp in missing_ticket_paths and fp not in seen_build_paths:
+            pages_to_build.append(mp)
+            seen_build_paths.add(fp)
+
+    if pages_to_build:
+        from utils.phased_codegen import build_targeted_pages, synthesize_deterministic_app_tsx
+        print(f"[visual_refiner] Mode A: Building {len(pages_to_build)} missing/stub MVP page(s): {[p['file_path'] for p in pages_to_build]}")
+        try:
+            built = build_targeted_pages(
+                pages_to_build=pages_to_build,
+                existing_files=generated_files,
+                blueprint=blueprint,
+                user_request=user_request,
+                extra_instructions=f"\nCRITIC NOTES:\n{repair_instructions}",
+                project_id=project_id,
+                label_prefix="visual_refiner:page_builder",
+            )
+            for fp, fc in built.items():
+                generated_files[fp] = fc
+            if mvp_pages:
+                generated_files["src/App.tsx"] = synthesize_deterministic_app_tsx(mvp_pages, generated_files)
+        except Exception as pb_err:
+            print(f"[visual_refiner] Mode A targeted page build warning: {pb_err}")
 
     is_follow_up = bool(
         state.get("delta_plan")
@@ -174,7 +216,12 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
     is_redesign = bool(is_follow_up and state.get("image_intent") == "design_reference")
     reference_visual_language = state.get("reference_visual_language")
 
-    target_paths = _identify_refinement_targets(
+    # Prioritize exact file paths cited in structured Layer 3 RepairTickets
+    ticket_targets = [
+        t["file_path"] for t in repair_tickets
+        if isinstance(t, dict) and t.get("file_path") in generated_files and t.get("ticket_type") != "missing_page"
+    ]
+    inferred_targets = _identify_refinement_targets(
         repair_instructions=repair_instructions,
         issues=issues,
         generated_files=generated_files,
@@ -182,6 +229,19 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
         is_redesign=is_redesign,
         reference_visual_language=reference_visual_language,
     )
+    target_paths = list(dict.fromkeys(ticket_targets + inferred_targets))[:6]
+
+    # Append structured per-file ticket details into repair_instructions for surgical clarity
+    if repair_tickets:
+        ticket_lines = [
+            f"- [{t.get('ticket_type', 'fix').upper()}] {t.get('file_path')}: {t.get('description')} -> FIX: {t.get('exact_fix')}"
+            for t in repair_tickets
+            if isinstance(t, dict)
+        ]
+        if ticket_lines:
+            repair_instructions = (
+                (repair_instructions + "\n\nSTRUCTURED PER-FILE REPAIR TICKETS:\n" + "\n".join(ticket_lines)).strip()
+            )
 
     print(f"[visual_refiner] Refining visual styling in target file(s): {target_paths}...")
 
@@ -350,9 +410,25 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
         for v_iss in vfs_issues:
             print(f"[visual_refiner] VFS Post-Refinement Heal: {v_iss}")
 
+        # Run Token Sanity Guard on src/index.css so visual refinement never introduces harsh borders or malformed RGB tokens
+        if isinstance(updated_files.get("src/index.css"), str):
+            from utils.theme_utils import validate_and_calibrate_theme_css
+            calibrated_css, css_fixes = validate_and_calibrate_theme_css(updated_files["src/index.css"])
+            if css_fixes:
+                updated_files["src/index.css"] = calibrated_css
+                print(f"[visual_refiner] Token Sanity Guard calibrated src/index.css: {css_fixes}")
+
+        from services.static_auditor import audit_static_codebase
+        refreshed_static = audit_static_codebase(updated_files, blueprint)
+        print(
+            f"[visual_refiner] Post-refinement Layer 1 Static Audit: passed={refreshed_static.get('passed')}, "
+            f"issues={len(refreshed_static.get('blocking_issues') or [])}"
+        )
+
         return {
             "generated_files": updated_files,
             "react_code": updated_files.get("src/App.tsx") or state.get("react_code") or "",
+            "static_audit": refreshed_static,
             "render_error": None,
             "status": "code_generated",
         }

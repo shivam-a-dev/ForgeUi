@@ -43,14 +43,22 @@ def render_ui_node(state: ForgeState, runtime: Runtime[ProjectContext] = None) -
     )
 
     verification_contract = state.get("verification_contract")
+    affected_files = state.get("affected_files") or []
+    change_req = state.get("change_request") or {}
+    is_broad_follow_up = bool(
+        state.get("scope") == "evolve"
+        or state.get("delta_plan")
+        or change_req.get("affects_theme")
+        or change_req.get("architectural_change")
+        or len(affected_files) > 2
+    )
     scope_to_change = bool(
-        state.get("delta_plan")
-        or state.get("scope") in ("patch", "evolve")
-        or mode == "iterate"
+        (state.get("scope") == "patch" or mode == "iterate")
+        and not is_broad_follow_up
     )
     qa_request = user_request
     if scope_to_change:
-        changed = state.get("affected_files") or []
+        changed = affected_files
         changed_text = ", ".join(changed) if changed else "the screen named in the request"
         qa_request = (
             f"{user_request}\n\n"

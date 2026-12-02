@@ -15,8 +15,9 @@ TypeErrors in generated React components:
 
 import os
 import re
-from models import reasoning_model
+from models import coder_model, reasoning_model
 from schemas import ForgeState
+from services.static_auditor import audit_static_codebase
 from services.ast_validator import (
     diagnose_undefined_element_error,
     extract_data_contract_context,
@@ -138,9 +139,11 @@ def syntax_fixer_node(state: ForgeState) -> dict:
             or any("Surgically repaired" in r for r in vfs_repairs)
         ):
             react_code = generated_files.get("src/App.tsx") or state.get("react_code", "")
+            refreshed_audit = audit_static_codebase(generated_files, state.get("blueprint"))
             return {
                 "generated_files": generated_files,
                 "react_code": react_code,
+                "static_audit": refreshed_audit,
                 "render_error": None,
                 "status": "code_generated",
             }
@@ -150,9 +153,11 @@ def syntax_fixer_node(state: ForgeState) -> dict:
     if not target:
         print("[syntax_fixer] Could not identify the file. Leaving the project unchanged.")
         if generated_files != orig_files:
+            refreshed_audit = audit_static_codebase(generated_files, state.get("blueprint"))
             return {
                 "generated_files": generated_files,
                 "react_code": generated_files.get("src/App.tsx") or state.get("react_code", ""),
+                "static_audit": refreshed_audit,
                 "render_error": None,
                 "status": "code_generated",
             }
@@ -167,11 +172,13 @@ def syntax_fixer_node(state: ForgeState) -> dict:
         fp: fc for fp, fc in generated_files.items() if fp != filepath
     })
 
-    print(f"[syntax_fixer] Fixing {filepath} ({len(file_content)} chars) with reasoning model...")
+    use_coder = len(file_content) > 12000
+    print(f"[syntax_fixer] Fixing {filepath} ({len(file_content)} chars) with {'coder' if use_coder else 'reasoning'} model...")
 
     try:
-        prompt = render_fix_prompt(full_error[:3000], filepath, file_content[:15000], data_context=data_context)
-        response = reasoning_model.invoke([{"role": "user", "content": prompt}])
+        prompt = render_fix_prompt(full_error[:3000], filepath, file_content[:60000], data_context=data_context)
+        fix_llm = coder_model if use_coder else reasoning_model
+        response = fix_llm.invoke([{"role": "user", "content": prompt}])
         raw_content = response.content if hasattr(response, "content") else response
         if isinstance(raw_content, list):
             fixed_content = "".join(
@@ -210,10 +217,15 @@ def syntax_fixer_node(state: ForgeState) -> dict:
         if filepath.endswith("App.tsx") or filepath == "src/App.tsx":
             react_code = generated_files[filepath]
 
-        print(f"[syntax_fixer] Successfully patched {filepath} ({len(file_content)} -> {len(generated_files[filepath])} chars)")
+        refreshed_audit = audit_static_codebase(generated_files, state.get("blueprint"))
+        print(
+            f"[syntax_fixer] Successfully patched {filepath} ({len(file_content)} -> {len(generated_files[filepath])} chars); "
+            f"Layer 1 static audit passed={refreshed_audit.get('passed')}"
+        )
         return {
             "generated_files": generated_files,
             "react_code": react_code,
+            "static_audit": refreshed_audit,
             "render_error": None,
             "status": "code_generated",
         }

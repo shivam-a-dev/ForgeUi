@@ -42,3 +42,15 @@ class CollectionCreateRequest(BaseModel):
 
 class CollectionFileAddRequest(BaseModel):
     filenames: list[str]
+
+class RestoreVersionRequest(BaseModel):
+    turn_id: str | None = Field(
+        default=None,
+        description="Target turn_id to restore. If omitted, restores the immediately preceding version (Undo latest edit).",
+    )
+
+class PrepareEditRequest(BaseModel):
+    turn_id: str = Field(
+        ...,
+        description="Turn ID of the user message being edited; reverts active project state to right before this turn.",
+    )

@@ -14,7 +14,7 @@ from langchain_core.messages import HumanMessage
 from langgraph.runtime import Runtime
 from models import coder_model_candidates, reasoning_model_candidates
 from prompts import CODEGEN_PROMPT, IMAGE_TO_CODE_PROMPT, SURGICAL_CODEGEN_PROMPT
-from schemas import ForgeState, MultiFileArtifact, ProjectContext
+from schemas import FileEntry, ForgeState, MultiFileArtifact, ProjectContext
 from services.ast_validator import extract_data_contract_context
 from services.content_inventory import format_inventory
 from services.version_history import get_version
@@ -23,7 +23,12 @@ from utils.file_block_parser import (
     SURGICAL_FILE_BLOCK_OUTPUT_INSTRUCTIONS,
     stream_file_blocks_with_fallbacks,
 )
-from utils.theme_utils import uses_design_tokens as _uses_design_tokens, wants_theme_toggle as _wants_theme_toggle
+from utils.theme_utils import (
+    infer_target_theme_mode as _infer_target_theme_mode,
+    uses_design_tokens as _uses_design_tokens,
+    validate_and_calibrate_theme_css as _validate_and_calibrate_theme_css,
+    wants_theme_toggle as _wants_theme_toggle,
+)
 
 
 def _append_file_block_format(messages, surgical: bool = False):
@@ -169,6 +174,36 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
         attached_images and not is_surgical and not blueprint.get("sections_spec") and scope == "vision_replicate"
     )
     use_frontier_initial = not bool(repair_instructions)
+    used_theme_sweep_files: set[str] = set()
+
+    # Check if this surgical follow-up is a focused theme/palette swap (eligible for 2-Step Frozen CSS + Parallel Residue Sweep)
+    _change_req = state.get("change_request") or {}
+    _contract = preservation_contract if isinstance(preservation_contract, dict) else {}
+    _lock_theme = _contract.get("lock_theme", not _change_req.get("affects_theme", False))
+    _is_theme_request = not _lock_theme
+    _req_lower = (user_request or "").lower()
+    _is_mixed_feature_ask = bool(
+        scope == "evolve"
+        or _change_req.get("architectural_change")
+        or _change_req.get("behavioral_change")
+        or (_change_req.get("intent_domain") and _change_req.get("intent_domain") != "theme_styling")
+        or any(
+            kw in _req_lower
+            for kw in (
+                "add ", "section", "page", "tab", "gamif", "animat", "motion",
+                "overhaul", "plain", "appealing", "apealing",
+                "interactive", "layout", "cohort", "catalog", "all course",
+            )
+        )
+    )
+    use_seamless_theme_sweep = bool(
+        is_surgical
+        and not is_vision_clone
+        and _is_theme_request
+        and not _is_mixed_feature_ask
+        and not repair_instructions
+        and not (restore_entry and restore_mode == "content_into_current_design")
+    )
 
     if attached_images and is_vision_clone:
         # ── Multimodal Vision-to-Code Track (Like Stitch / v0) ─────────
@@ -202,6 +237,28 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
         print(f"[generate_code_node] Invoking multimodal Vision-to-Code generator with {len(attached_images)} reference image(s)...")
         artifact: MultiFileArtifact = _invoke_codegen([message], use_frontier=use_frontier_initial, project_id=project_id)
 
+    elif use_seamless_theme_sweep:
+        # ── 2-Step Seamless Theme Swap Pipeline (Frozen CSS + Parallel Residue Sweep) ──
+        from utils.theme_sweep import run_theme_swap_pipeline
+
+        has_design_ref = bool(attached_images and image_intent == "design_reference")
+        swapped_files = run_theme_swap_pipeline(
+            user_request=user_request,
+            existing_files=existing_files,
+            blueprint=blueprint,
+            wants_toggle=_wants_theme_toggle(user_request, state.get("delta_plan")),
+            reference_visual_language=state.get("reference_visual_language"),
+            attached_images=attached_images if has_design_ref else None,
+            project_id=project_id,
+        )
+        used_theme_sweep_files = set(swapped_files.keys())
+        artifact = MultiFileArtifact(
+            explanation="Applied seamless 2-step theme update.",
+            files=[FileEntry(path=p, content=c) for p, c in swapped_files.items()],
+            entry_file="src/App.tsx",
+            dependencies=existing_deps or {},
+        )
+
     elif is_surgical:
         # ── Lovable-Standard Intent-Constrained Surgical Modification Track ──
         prompt = SURGICAL_CODEGEN_PROMPT
@@ -211,30 +268,15 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
         lock_theme = contract.get("lock_theme", not change_req.get("affects_theme", False))
         lock_branding = contract.get("lock_branding", not should_create_logo)
         is_theme_request = not lock_theme
-        has_design_ref = bool(attached_images and image_intent == "design_reference")
-        token_based_project = _uses_design_tokens(existing_files)
         pure_token_theme_swap = False
 
         if is_theme_request:
-            if not has_design_ref and token_based_project:
-                if _wants_theme_toggle(user_request, state.get("delta_plan")):
-                    # Toggle needs src/index.css (.dark block) + only the root/nav file(s) holding the toggle button
-                    toggle_targets = ["src/index.css"]
-                    for cand in ("src/App.tsx", "src/components/Navbar.tsx", "src/components/Header.tsx", "src/components/Sidebar.tsx"):
-                        if cand in existing_files and cand not in toggle_targets:
-                            toggle_targets.append(cand)
-                    affected_files = toggle_targets
-                else:
-                    # Pure palette/theme replacement on a token-based app: edit src/index.css only so 0 TSX components drift
-                    affected_files = ["src/index.css"]
-                    pure_token_theme_swap = True
-            else:
-                if "src/index.css" not in affected_files:
-                    affected_files.append("src/index.css")
-                all_ui_files = [f for f in existing_files.keys() if f.endswith((".tsx", ".jsx"))]
-                for f in all_ui_files:
-                    if f not in affected_files:
-                        affected_files.append(f)
+            if "src/index.css" not in affected_files:
+                affected_files.append("src/index.css")
+            all_ui_files = [f for f in existing_files.keys() if f.endswith((".tsx", ".jsx", ".ts"))]
+            for f in all_ui_files:
+                if f not in affected_files:
+                    affected_files.append(f)
 
         if not affected_files:
             affected_files = ["src/App.tsx"]
@@ -400,7 +442,11 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
             print(f"[generate_code_node] Generating multimodal surgical patch with {len(attached_images)} screenshot(s) (intent: {image_intent or 'bug_report'}) targeting {len(affected_files)} file(s): {affected_files}...")
             artifact: MultiFileArtifact = _invoke_codegen([message], use_frontier=use_frontier_patch, surgical=True, project_id=project_id)
         else:
-            use_frontier_patch = bool(not lock_theme and not repair_instructions and not pure_token_theme_swap)
+            use_frontier_patch = bool(
+                (scope == "evolve" or len(affected_files) > 2 or not lock_theme)
+                and not repair_instructions
+                and not pure_token_theme_swap
+            )
             print(f"[generate_code_node] Generating intent-constrained surgical patch targeting {len(affected_files)} file(s): {affected_files}...")
             artifact: MultiFileArtifact = _invoke_codegen(
                 [{"role": "user", "content": prompt}],
@@ -410,14 +456,19 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
             )
 
     else:
-        # ── Greenfield Scaffolding Track (Fresh Project Rebuild or Structural Repair) ──────
-        prompt = CODEGEN_PROMPT.replace("{blueprint}", bp_str)
+        # ── Greenfield Scaffolding Track (Fresh Project Build) ──────
+        has_real_blueprint = bool(blueprint and (blueprint.get("pages") or blueprint.get("sections_spec") or blueprint.get("layout_strategy")))
+        bp_block = f"PROJECT BLUEPRINT:\n{bp_str}" if has_real_blueprint else "Design the full architecture, palette, and pages directly from the User Request below."
+        prompt = CODEGEN_PROMPT.replace("{blueprint}", bp_block)
         if user_request:
-            prompt += f"\n\nORIGINAL USER REQUEST:\n{user_request}\n"
+            prompt = f"USER REQUEST:\n{user_request}\n\n" + prompt
 
-        # Only data-driven additions: the blueprint (incl. layout_strategy) already carries the design decisions.
+        ref_visual_lang = state.get("reference_visual_language")
+        if ref_visual_lang:
+            prompt += f"\n\n{ref_visual_lang}\n"
+
+        # Only run dedicated SVG Craft when a real visual_metaphor is explicitly planned
         visual_metaphor = (blueprint.get("visual_metaphor") or "").strip()
-        sections_spec = blueprint.get("sections_spec") or []
         crafted_motif_code: str | None = None
         if visual_metaphor and not repair_instructions:
             from utils.svg_craft import craft_visual_motif_component
@@ -430,40 +481,48 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
 
         if crafted_motif_code:
             prompt += (
-                f"\n\nPRE-BUILT STUDIO-GRADE VISUAL MOTIF COMPONENT (`src/components/VisualMotif.tsx`):\n"
-                f"- A dedicated vector illustrator has ALREADY created `src/components/VisualMotif.tsx` for: {visual_metaphor}\n"
-                f"- Component API: `import VisualMotif from './components/VisualMotif'` (or `'../components/VisualMotif'`), accepting `{{ className?: string; animate?: boolean }}`.\n"
-                f"- DO NOT rewrite or replace `src/components/VisualMotif.tsx`, and DO NOT draw a separate crude inline SVG for this subject.\n"
-                f"- Instead, import `<VisualMotif className=\"w-56 h-auto ...\" />` directly and render it ONCE inside a single `framer-motion` scroll/hover wrapper (`useScroll` + `useSpring` + `useTransform`) so it is IMMEDIATELY visible (`opacity: 1`, never `opacity: 0`!) at `scrollYProgress = 0` in the upper-right hero viewport and animates smoothly as requested (do not mount a duplicate static copy inside the Hero section).\n"
-                f"- Keep the product name (`{blueprint.get('app_name', 'Brand')}`), logo, and copy about the real product.\n"
+                f"\n\nPRE-BUILT ILLUSTRATION COMPONENT (`src/components/VisualMotif.tsx`):\n"
+                f"Import `VisualMotif` from `./components/VisualMotif` (`{{ className?: string; animate?: boolean }}`) "
+                f"for `{visual_metaphor}` and render it once with smooth visible motion from scroll 0.\n"
             )
         elif visual_metaphor:
-            prompt += (
-                f"\n\nREQUESTED VISUAL MOTIF (KEEP SEPARATE FROM BRAND NAME/LOGO):\n"
-                f"- Build this as real illustrated/animated components (layered SVG + `framer-motion`), not a small icon: {visual_metaphor}\n"
-                f"- The product name (`{blueprint.get('app_name', 'Brand')}`), logo, and copy stay about the real product.\n"
-            )
-        if not sections_spec:
-            prompt += (
-                "\n\nNo `sections_spec` was planned for this run. Decide the structure and content directly from the user's request, "
-                "covering everything it implies with real domain content and working interactions.\n"
-            )
+            prompt += f"\n\nVISUAL MOTIF: Build `{visual_metaphor}` as layered multi-path SVG artwork.\n"
 
         if blueprint.get("logo_url"):
             prompt += (
-                f"\n\nBESPOKE BRAND LOGO URL:\n"
-                f"The brand logo URL is: \"{blueprint['logo_url']}\"\n"
-                f"Render an `<img>` with that exact `src` URL, `alt=\"{blueprint.get('app_name', 'Brand')} Logo\"`, and an `onError` fallback, sized and placed naturally for this product's header/navigation.\n"
+                f"\n\nBRAND LOGO URL: \"{blueprint['logo_url']}\" "
+                f"(render with `alt=\"{blueprint.get('app_name', 'Brand')} Logo\"` and an `onError` fallback).\n"
             )
 
         if repair_instructions:
-            prompt += (
-                f"\n\nCRITIC REPAIR INSTRUCTIONS:\n"
-                f"The previous generation had the following visual or runtime issues:\n{repair_instructions}\n\n"
-                f"DIRECTIVE: Fix these issues surgically. DO NOT delete, simplify, or dumb down existing components, cards, tables, charts, or Tailwind classes. PRESERVE and ELEVATE the visual design quality!"
-            )
+            prompt += f"\n\nREPAIR INSTRUCTIONS:\n{repair_instructions}\n"
 
-        if attached_images:
+        mvp_pages = blueprint.get("mvp_pages") or []
+        use_phased_mvp = bool(
+            isinstance(mvp_pages, list)
+            and len(mvp_pages) >= 4
+            and not attached_images
+            and not repair_instructions
+        )
+
+        if use_phased_mvp:
+            from utils.phased_codegen import run_phased_mvp_codegen
+            try:
+                artifact = run_phased_mvp_codegen(
+                    user_request=user_request,
+                    blueprint=blueprint,
+                    crafted_motif_code=crafted_motif_code,
+                    reference_visual_language=ref_visual_lang,
+                    project_id=project_id,
+                )
+            except Exception as phased_err:
+                print(f"[generate_code_node] Phased MVP codegen failed ({phased_err}); falling back to single-pass streaming.")
+                artifact = _invoke_codegen(
+                    [{"role": "user", "content": prompt}],
+                    use_frontier=use_frontier_initial,
+                    project_id=project_id,
+                )
+        elif attached_images:
             prompt += (
                 f"\n\nATTACHED REFERENCE IMAGE(S) ({len(attached_images)}):\n"
                 f"Use the attached image(s) for domain content, product steps/terminology, and visual inspiration while fulfilling the full Project Blueprint (sections_spec, layout_strategy, visual_metaphor) and user request."
@@ -507,10 +566,14 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
         allowed_targets = set(contract.get("allowed_to_modify") or affected_files)
         if not contract.get("lock_theme", True):
             allowed_targets.add("src/index.css")
+        if used_theme_sweep_files:
+            allowed_targets.update(used_theme_sweep_files)
         allowed_creates = set(contract.get("allowed_to_create", []))
         preserved_files = set(contract.get("preserve", []))
         if not contract.get("lock_theme", True):
             preserved_files.discard("src/index.css")
+        if used_theme_sweep_files:
+            preserved_files.difference_update(used_theme_sweep_files)
         has_design_reference = bool(attached_images and image_intent == "design_reference")
 
         filtered_incoming = {}
@@ -560,6 +623,22 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
     if ast_issues:
         for issue in ast_issues:
             print(f"[generate_code_node] AST Pre-flight: {issue}")
+
+    # Universal Token Sanity Guard: prevent harsh black light-mode borders, glaring dark borders,
+    # malformed hex/comma RGB vars, and low-contrast status tokens on every build path
+    if isinstance(generated_files.get("src/index.css"), str):
+        css_target_mode = _infer_target_theme_mode(
+            user_request if (_is_theme_request or not is_surgical) else None,
+            blueprint=blueprint,
+            css=generated_files["src/index.css"],
+        )
+        calibrated_css, css_fixes = _validate_and_calibrate_theme_css(
+            generated_files["src/index.css"],
+            target_mode=css_target_mode,
+        )
+        if css_fixes:
+            generated_files["src/index.css"] = calibrated_css
+            print(f"[generate_code_node] Token Sanity Guard calibrated src/index.css: {css_fixes}")
 
     # Ensure brand logo URLs are exact and never corrupted by LLM character hallucinations
     # GUARD: Only replace if a new logo was explicitly requested or on fresh greenfield scaffold
@@ -622,10 +701,41 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
 
     total_chars = sum(len(c) for c in generated_files.values())
     print(f"[generate_code_node] Generated {len(generated_files)} files ({total_chars} total chars)")
+
+    # Layer 1 Critic: Deterministic esbuild + MVP coverage + dead-link static audit (<300ms, $0 LLM cost)
+    from services.static_auditor import audit_static_codebase
+    static_audit = audit_static_codebase(generated_files, blueprint)
+    if static_audit.get("blocking_issues"):
+        print(f"[generate_code_node] Layer 1 Static Audit flagged {len(static_audit['blocking_issues'])} issue(s):")
+        for issue in static_audit["blocking_issues"][:6]:
+            print(f"  - {issue}")
+    else:
+        print("[generate_code_node] Layer 1 Static Audit PASSED (esbuild=OK, 0 dead links, 100% MVP routes wired).")
     
     routes = getattr(artifact, "routes", []) or []
     if not routes and blueprint.get("routes"):
         routes = blueprint.get("routes")
+    if not routes and react_code:
+        seen_paths: set[str] = set()
+        extracted_routes: list[dict] = []
+        for match in re.finditer(r'<Route\b[^>]*\bpath=["\']([^"\']+)["\']', react_code):
+            raw_path = (match.group(1) or "").strip()
+            if not raw_path or raw_path == "*" or ":" in raw_path or "*" in raw_path:
+                continue
+            norm_path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
+            if norm_path in seen_paths:
+                continue
+            seen_paths.add(norm_path)
+            label = (
+                "Overview"
+                if norm_path == "/"
+                else " ".join(w.capitalize() for w in re.split(r"[-_/]+", norm_path.lstrip("/")) if w)
+            )
+            extracted_routes.append({"path": norm_path, "label": label})
+        if extracted_routes:
+            if not any(r["path"] == "/" for r in extracted_routes):
+                extracted_routes.insert(0, {"path": "/", "label": "Overview"})
+            routes = extracted_routes
 
     return {
         "code_artifact": artifact.model_dump(),
@@ -633,5 +743,6 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
         "generated_files": generated_files,
         "generated_dependencies": artifact.dependencies or {},
         "routes": routes,
+        "static_audit": static_audit,
         "status": "code_generated"
     }

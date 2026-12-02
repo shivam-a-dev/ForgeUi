@@ -2,7 +2,7 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { Menu, PanelLeftOpen, PanelRightClose, Play } from 'lucide-react';
+import { History, Loader2, Menu, PanelLeftOpen, PanelRightClose, Play, RotateCcw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Tooltip } from '@/components/ui/tooltip';
 import { CommonLoader } from '@/components/ui/common-loader';
@@ -67,7 +67,11 @@ interface WorkspacePreviewPanelProps {
   onRouteChange: (route: string) => void;
   versions?: any[];
   activeTurnId?: string | null;
+  activeVersionNumber?: number | null;
+  activeVersionTurnId?: string | null;
   onSelectVersion: (turnId: string | null) => void;
+  onRestoreVersion?: (turnId?: string) => void;
+  isRestoring?: boolean;
   isLiveAgentStreaming: boolean;
   isChatCollapsed: boolean;
   isSidebarCollapsed: boolean;
@@ -97,7 +101,11 @@ export function WorkspacePreviewPanel({
   onRouteChange,
   versions,
   activeTurnId,
+  activeVersionNumber,
+  activeVersionTurnId,
   onSelectVersion,
+  onRestoreVersion,
+  isRestoring = false,
   isLiveAgentStreaming,
   isChatCollapsed,
   isSidebarCollapsed,
@@ -114,6 +122,20 @@ export function WorkspacePreviewPanel({
   isGenerating,
   onAddFilesToChat,
 }: WorkspacePreviewPanelProps) {
+  const activeVersion =
+    activeTurnId && versions && versions.length > 0
+      ? versions.find((v) => v.turn_id === activeTurnId) || null
+      : null;
+  const currentHeadTurnId =
+    activeVersionTurnId ||
+    (versions && versions.length > 0 ? versions[versions.length - 1].turn_id : null);
+  const currentHeadVersion =
+    activeVersionNumber ||
+    (versions && versions.length > 0 ? versions[versions.length - 1].version : null);
+  const isViewingOlderVersion = Boolean(
+    activeVersion && currentHeadTurnId && activeVersion.turn_id !== currentHeadTurnId
+  );
+
   return (
     <div className="flex flex-col h-full w-full overflow-hidden bg-[#090B10] bg-drafting-grid relative">
       {/* Preview Header & Toolbar */}
@@ -129,6 +151,8 @@ export function WorkspacePreviewPanel({
         onRefresh={onRefresh}
         versions={versions}
         activeTurnId={activeTurnId}
+        activeVersionNumber={currentHeadVersion}
+        activeVersionTurnId={currentHeadTurnId}
         onSelectVersion={onSelectVersion}
         isLiveAgentStreaming={isLiveAgentStreaming}
         leftActions={
@@ -172,6 +196,54 @@ export function WorkspacePreviewPanel({
           </Tooltip>
         }
       />
+
+      {/* Lovable-style Historical Version Preview Banner */}
+      {isViewingOlderVersion && activeVersion && (
+        <div className="px-3.5 py-2 bg-amber-500/10 border-b border-amber-500/25 flex items-center justify-between gap-3 shrink-0 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <History size={13} className="text-amber-400 shrink-0" />
+            <span className="text-amber-200 font-medium shrink-0">
+              Viewing v{activeVersion.version}
+            </span>
+            <span className="text-amber-300/75 truncate hidden sm:inline">
+              (read-only preview — restore to continue building from this version)
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              disabled={isRestoring}
+              onClick={() => onSelectVersion(null)}
+              className="h-7 px-2.5 text-[11px] text-neutral-300 hover:text-white hover:bg-white/[0.08] rounded-lg cursor-pointer"
+            >
+              Back to latest
+            </Button>
+            {onRestoreVersion && (
+              <Button
+                type="button"
+                size="xs"
+                disabled={isGenerating || isRestoring}
+                onClick={() => onRestoreVersion(activeVersion.turn_id)}
+                className="h-7 px-3 text-[11px] font-medium bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/40 rounded-lg cursor-pointer flex items-center gap-1.5 transition-all"
+              >
+                {isRestoring ? (
+                  <>
+                    <Loader2 size={11} className="animate-spin" />
+                    <span>Restoring...</span>
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw size={11} />
+                    <span>Restore v{activeVersion.version}</span>
+                  </>
+                )}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Preview, Live Agent, Files, or Code Content */}
       <div className="flex-1 min-h-0 w-full h-full overflow-hidden">

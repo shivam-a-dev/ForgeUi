@@ -52,6 +52,7 @@ class StreamService {
     }
 
     const currentTurnId = existingTurnId || `turn-${Date.now()}`;
+    const nowIso = new Date().toISOString();
     const initialTurn: ChatTurn = {
       id: currentTurnId,
       userPrompt: userRequest,
@@ -60,6 +61,8 @@ class StreamService {
       steps: [],
       suggestions: [],
       status: 'working',
+      userCreatedAt: nowIso,
+      created_at: nowIso,
     };
 
     // Atomically initialize/replace turn in global Zustand store (prevents empty-screen flash on Retry)

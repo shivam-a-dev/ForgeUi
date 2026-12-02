@@ -37,6 +37,8 @@ def load_version_history(supabase: Any, project_id: str, keep_last: int = 5) -> 
         if role != "assistant":
             continue
         meta = msg.get("metadata") or {}
+        if meta.get("type") in ("restore", "reset_baseline"):
+            continue
         files = meta.get("generated_files")
         if not files or meta.get("status") == "stopped":
             continue

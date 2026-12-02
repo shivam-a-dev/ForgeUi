@@ -174,7 +174,7 @@ export function ClarificationCard({
             onClick={handleSkip}
             disabled={disabled || isSubmitting}
             className="h-7 px-2 text-[11px] text-neutral-400 hover:text-neutral-200 hover:bg-white/5 cursor-pointer gap-1.5"
-            title="Skip clarification and build using intelligent defaults"
+            title="Skip and build with the top recommended design"
           >
             <FastForward size={12} className="group-hover:translate-x-0.5 transition-transform" />
             <span>Skip & Build</span>
@@ -246,7 +246,14 @@ export function ClarificationCard({
                         )}
                       </div>
                     )}
-                    <span>{opt.title}</span>
+                    <div className="flex items-center gap-2">
+                      <span>{opt.title}</span>
+                      {idx === 0 && (
+                        <span className="px-1.5 py-0.5 rounded text-[9px] font-medium uppercase tracking-wider bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                          Recommended
+                        </span>
+                      )}
+                    </div>
                   </div>
                 }
                 titleClassName="text-xs font-semibold text-neutral-100 group-hover:text-cyan-300 transition-colors"

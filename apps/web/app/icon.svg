@@ -1,0 +1,35 @@
+<svg width="64" height="64" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141824" />
+      <stop offset="50%" stop-color="#0E121A" />
+      <stop offset="100%" stop-color="#080A0F" />
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="rgba(139, 92, 246, 0.55)" />
+      <stop offset="100%" stop-color="rgba(34, 211, 238, 0.45)" />
+    </linearGradient>
+    <linearGradient id="anvilGrad" x1="8" y1="48" x2="56" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6" />
+      <stop offset="48%" stop-color="#4F7CF6" />
+      <stop offset="100%" stop-color="#22D3EE" />
+    </linearGradient>
+    <linearGradient id="sparkleGrad" x1="44" y1="22" x2="58" y2="8" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#22D3EE" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="1.5" />
+  <g transform="translate(6.4 6.4) scale(0.8)">
+    <path
+      d="M 8 28.5 L 23.5 28.5 L 23.5 25 L 32.5 25 Q 40.8 24.4 42 15.2 Q 43.2 24.4 51.5 25 L 54.5 25 C 54.2 30.8 49 32.8 42.5 35.6 C 40.4 37.8 39.8 40.4 40.2 42.8 C 40.6 45.6 43 47.4 45.5 48 L 45.5 52.5 L 21.5 52.5 L 21.5 48 C 24.8 47.2 27.6 45.2 27.6 41.6 C 27.6 38.6 25.6 36.8 22.8 36.2 C 15 35.2 9.4 32.2 8 28.5 Z"
+      stroke="url(#anvilGrad)"
+      stroke-width="3.4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <path d="M 23.5 28.5 L 23.5 36.2" stroke="url(#anvilGrad)" stroke-width="3.4" stroke-linecap="round" />
+    <path d="M 32.5 25 Q 40.8 25.8 42 35.4 Q 43.2 25.8 51.5 25" stroke="url(#anvilGrad)" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M 51.2 9.2 Q 52 14.5 57.2 15.3 Q 52 16.1 51.2 21.4 Q 50.4 16.1 45.2 15.3 Q 50.4 14.5 51.2 9.2 Z" fill="url(#sparkleGrad)" />
+  </g>
+</svg>

@@ -175,7 +175,7 @@ or_glm_flash = build_chat_model(
     "openrouter/z-ai/glm-5.3-flash",
     timeout=90,
     max_retries=0,
-    max_tokens=24576,
+    max_tokens=32768,
     extra_body={"reasoning": {"max_tokens": 512}},
 )
 or_glm_svg_craft = build_chat_model(
@@ -189,16 +189,17 @@ or_deepseek_flash = build_chat_model(
     "openrouter/deepseek/deepseek-v4.1-flash",
     timeout=90,
     max_retries=0,
-    max_tokens=24576,
+    max_tokens=32768,
 )
 or_gpt_luna = build_chat_model(
     "openrouter/openai/gpt-6-luna",
     timeout=60,
     max_retries=0,
-    max_tokens=24576,
+    max_tokens=32768,
 )
 
-openrouter_ranked_stack = [or_glm_flash, or_deepseek_flash, or_gpt_luna]
+openrouter_ranked_stack = [or_deepseek_flash, or_glm_flash, or_gpt_luna]
+openrouter_vision_stack = [or_glm_flash, or_gpt_luna, or_deepseek_flash]
 svg_craft_model_candidates = [or_glm_svg_craft, or_deepseek_flash, or_gpt_luna]
 
 # 1. Fast & Cheap Utility Stack (Guardrail, Title, Summary, Clarify, Text Router)
@@ -237,9 +238,9 @@ reasoning_model_candidates = [gemini_primary] + openrouter_ranked_stack
 reasoning_model = gemini_primary.with_fallbacks(openrouter_ranked_stack)
 
 # 3. High-Quality Design & Blueprint Stack (planner, synthesize, visual_refiner)
-# Runs directly on the ranked OpenRouter stack for consistent architecture & polish (~$0.001/call).
+# Runs directly on the ranked OpenRouter stack (DeepSeek V4.1 Flash primary -> GLM-5.3 Flash -> GPT-6 Luna).
 design_model_candidates = list(openrouter_ranked_stack)
-design_model = or_glm_flash.with_fallbacks([or_deepseek_flash, or_gpt_luna])
+design_model = or_deepseek_flash.with_fallbacks([or_glm_flash, or_gpt_luna])
 
 # 4. Primary Codegen Stack (generate_code) — NO Gemini Direct in codegen
 coder_override = (getattr(settings, "coder_model", None) or os.getenv("CODER_MODEL") or "").strip()
@@ -249,7 +250,7 @@ if coder_override:
             coder_override,
             timeout=90,
             max_retries=0,
-            max_tokens=24576,
+            max_tokens=32768,
         )
         primary_slug = coder_override.replace("openrouter/", "").strip().lower()
         coder_fallback_models = [
@@ -260,29 +261,29 @@ if coder_override:
         print(f"[models] Primary codegen model active: {coder_override} (fallbacks: {[m.model_name for m in coder_fallback_models]})")
     except Exception as e:
         print(f"[models] Failed to load custom coder {coder_override}: {e}. Using ranked OpenRouter stack.")
-        frontier_coder_primary = or_glm_flash
-        coder_fallback_models = [or_deepseek_flash, or_gpt_luna]
+        frontier_coder_primary = or_deepseek_flash
+        coder_fallback_models = [or_glm_flash, or_gpt_luna]
         coder_model = frontier_coder_primary.with_fallbacks(coder_fallback_models)
 else:
-    frontier_coder_primary = or_glm_flash
-    coder_fallback_models = [or_deepseek_flash, or_gpt_luna]
+    frontier_coder_primary = or_deepseek_flash
+    coder_fallback_models = [or_glm_flash, or_gpt_luna]
     coder_model = frontier_coder_primary.with_fallbacks(coder_fallback_models)
 
 coder_model_candidates = [frontier_coder_primary, *coder_fallback_models]
 
 # 5. Vision Review & Multimodal Planning/Synthesis (visual_critic, multimodal planner/synthesize/router)
-# Runs directly on the native-vision ranked OpenRouter stack (eliminates Google Gemini 503 failures).
+# Keeps native-vision GLM-5.3 Flash -> GPT-6 Luna first for screenshot analysis.
 critic_override = getattr(settings, "critic_model", None) or os.getenv("CRITIC_MODEL")
 if critic_override:
     try:
         custom_critic = build_chat_model(critic_override, timeout=90, max_retries=0, max_tokens=4096)
-        critic_vision_model = custom_critic.with_fallbacks(openrouter_ranked_stack)
+        critic_vision_model = custom_critic.with_fallbacks(openrouter_vision_stack)
         print(f"[models] Custom critic vision model active: {critic_override}")
     except Exception as e:
-        print(f"[models] Failed to load custom critic {critic_override}: {e}. Using ranked OpenRouter stack.")
-        critic_vision_model = or_glm_flash.with_fallbacks([or_deepseek_flash, or_gpt_luna])
+        print(f"[models] Failed to load custom critic {critic_override}: {e}. Using vision OpenRouter stack.")
+        critic_vision_model = or_glm_flash.with_fallbacks([or_gpt_luna, or_deepseek_flash])
 else:
-    critic_vision_model = or_glm_flash.with_fallbacks([or_deepseek_flash, or_gpt_luna])
+    critic_vision_model = or_glm_flash.with_fallbacks([or_gpt_luna, or_deepseek_flash])
 
 # 6. Parallel Specialist Workers (Product / Research / Design)
 # Free Gemini Lite first, instant failover to DeepSeek V4.1 Flash -> GPT-6 Luna on 503/429.

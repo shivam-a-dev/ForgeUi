@@ -37,6 +37,7 @@ class SandpackSandboxProvider(SandboxProvider):
         deps = dict(base_deps or {})
         known_packages = {
             "recharts": "^2.12.0",
+            "react-is": "^18.2.0",
             "@tanstack/react-table": "^8.20.0",
             "framer-motion": "^11.0.0",
             "lucide-react": "^0.460.0",
@@ -67,6 +68,8 @@ class SandpackSandboxProvider(SandboxProvider):
                 if pkg_name in skip_packages or pkg_name in deps:
                     continue
                 deps[pkg_name] = known_packages.get(pkg_name, "latest")
+        if "recharts" in deps and "react-is" not in deps:
+            deps["react-is"] = "^18.2.0"
         return deps
 
     def write_files(
@@ -129,7 +132,7 @@ class SandpackSandboxProvider(SandboxProvider):
             elif user_request or blueprint or repair_instructions:
                 try:
                     from ..qa_agent import run_qa_agent
-                    print(f"[SandpackSandbox] Using LLM-driven QA agent (context-aware, is_revision={is_revision})")
+                    print(f"[SandpackSandbox] Running deterministic browser QA audit (is_revision={is_revision})")
                     evidence = run_qa_agent(
                         agent=agent,
                         server_url=self.preview_url,

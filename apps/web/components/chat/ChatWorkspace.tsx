@@ -38,12 +38,15 @@ export default function ChatWorkspace({
     projectFiles,
     addProjectFile,
     isGenerating,
+    isRestoring,
     isLoadingHistory,
     error,
     streamGeneration,
     retryGeneration,
     stopGeneration,
     resumeGeneration,
+    restoreVersion,
+    editAndResendTurn,
     screenshotUrl,
     reactCode,
     generatedFiles,
@@ -52,6 +55,8 @@ export default function ChatWorkspace({
     setActiveTurnId,
     routes,
     versions,
+    activeVersionNumber,
+    activeVersionTurnId,
   } = useStreamGeneration(projectId);
 
   // 3. Browser Agent Live Streaming
@@ -206,6 +211,13 @@ export default function ChatWorkspace({
                 onModeChange={setMode}
                 activeTurnId={activeTurnId}
                 onSelectTurn={setActiveTurnId}
+                onRestoreVersion={restoreVersion}
+                onEditTurn={async (turnId, editedPrompt, attachedFiles) => {
+                  if (!isGenerating) {
+                    await editAndResendTurn(turnId, editedPrompt, attachedFiles, mode);
+                  }
+                }}
+                isRestoring={isRestoring}
                 onSelectSuggestion={(text) => !isGenerating && streamGeneration(text, [], mode)}
                 onRetryTurn={(turnId, prompt, attachedFiles) => !isGenerating && retryGeneration(turnId, prompt, mode, attachedFiles)}
                 onResumeGeneration={resumeGeneration}
@@ -240,7 +252,11 @@ export default function ChatWorkspace({
                       onRouteChange={setCurrentRoute}
                       versions={versions}
                       activeTurnId={activeTurnId}
+                      activeVersionNumber={activeVersionNumber}
+                      activeVersionTurnId={activeVersionTurnId}
                       onSelectVersion={setActiveTurnId}
+                      onRestoreVersion={restoreVersion}
+                      isRestoring={isRestoring}
                       isLiveAgentStreaming={isLiveAgentStreaming}
                       isChatCollapsed={isChatCollapsed}
                       isSidebarCollapsed={isSidebarCollapsed}

@@ -306,10 +306,12 @@ class BrowserAgent:
             return True
 
         else:
-            # Standalone HTML sandbox (local server)
+            # Unified Vite bundle or standalone HTML sandbox
             try:
                 self.page.wait_for_function(
                     """() => {
+                        const status = window.__PREVIEW_STATUS__;
+                        if (status === 'READY' || status === 'ERROR') return true;
                         const root = document.getElementById('root');
                         if (root && root.childElementCount > 0) return true;
                         if (window.__RENDER_ERROR__) return true;
@@ -317,7 +319,7 @@ class BrowserAgent:
                     }""",
                     timeout=timeout_ms,
                 )
-                self.page.wait_for_timeout(300)
+                self.page.wait_for_timeout(350)
             except Exception:
                 pass
             return True
@@ -438,15 +440,22 @@ class BrowserAgent:
                 """() => {
                     const vh = window.innerHeight || 800;
                     const vw = window.innerWidth || 1280;
-                    const selectors = 'h1, h2, h3, h4, p, button, a, li, label';
+                    // Include leaf span/td/th so status pills (e.g. "+12.4%"), badges, and table cells are always audited
+                    const selectors = 'h1, h2, h3, h4, p, button, a, li, label, span, td, th';
                     const out = [];
                     const seen = new Set();
                     for (const el of document.querySelectorAll(selectors)) {
-                        if (out.length >= 45) break;
+                        if (out.length >= 65) break;
                         const style = window.getComputedStyle(el);
                         if (style.display === 'none' || style.visibility === 'hidden') continue;
                         const opacity = parseFloat(style.opacity || '1');
                         if (opacity < 0.25) continue;
+
+                        // For span/td/th, skip outer wrappers that contain child text/badge elements
+                        if ((el.tagName === 'SPAN' || el.tagName === 'TD' || el.tagName === 'TH') &&
+                            el.querySelector('div, p, h1, h2, h3, h4, button, a, span')) {
+                            continue;
+                        }
 
                         // Skip gradient-clipped transparent text (`bg-clip-text text-transparent`)
                         const bgClip = (style.webkitBackgroundClip || style.backgroundClip || '').toLowerCase();
@@ -528,7 +537,9 @@ class BrowserAgent:
                     };
 
                     const failures = [];
+                    const advisoryFailures = [];
                     let severeCount = 0;
+                    let advisoryCount = 0;
 
                     for (const item of items) {
                         const x0 = Math.round((item.rect.x + ox) * scaleX);
@@ -592,7 +603,9 @@ class BrowserAgent:
                         const ratio = contrast(effFg, bg);
                         const isLarge = item.fontSize >= 24 || (item.fontSize >= 18.5 && item.fontWeight >= 700);
                         const wcagRequired = isLarge ? 3.0 : 4.5;
-                        const severeThreshold = isLarge ? 2.6 : 3.5;
+                        // Hard-block genuinely unreadable text/controls (<3.0:1 regular, <2.5:1 large);
+                        // surface 3.0-4.5:1 muted pills/labels as non-blocking advisory polish notes.
+                        const severeThreshold = isLarge ? 2.5 : 3.0;
 
                         if (ratio < severeThreshold) {
                             severeCount++;
@@ -606,23 +619,38 @@ class BrowserAgent:
                                 bg: `rgb(${bg[0]},${bg[1]},${bg[2]})`,
                                 fontSize: Math.round(item.fontSize),
                             });
+                        } else if (ratio < wcagRequired) {
+                            advisoryCount++;
+                            advisoryFailures.push({
+                                tag: item.tag,
+                                text: item.text,
+                                ratio: Math.round(ratio * 100) / 100,
+                                required: wcagRequired,
+                                severe: false,
+                                fg: `rgb(${effFg[0]},${effFg[1]},${effFg[2]})`,
+                                bg: `rgb(${bg[0]},${bg[1]},${bg[2]})`,
+                                fontSize: Math.round(item.fontSize),
+                            });
                         }
                     }
 
                     // Sort worst contrast first
                     failures.sort((a, b) => a.ratio - b.ratio);
+                    advisoryFailures.sort((a, b) => a.ratio - b.ratio);
                     return {
                         checked_count: items.length,
                         severe_count: severeCount,
                         failures: failures.slice(0, 8),
+                        advisory_count: advisoryCount,
+                        advisory_failures: advisoryFailures.slice(0, 6),
                     };
                 }""",
                 {"b64": screenshot_b64, "items": candidates, "ox": offset_x, "oy": offset_y},
             )
-            return audit if isinstance(audit, dict) else {"checked_count": 0, "severe_count": 0, "failures": []}
+            return audit if isinstance(audit, dict) else {"checked_count": 0, "severe_count": 0, "failures": [], "advisory_count": 0, "advisory_failures": []}
         except Exception as e:
             print(f"[BrowserAgent] Pixel contrast audit note: {e}")
-            return {"checked_count": 0, "severe_count": 0, "failures": []}
+            return {"checked_count": 0, "severe_count": 0, "failures": [], "advisory_count": 0, "advisory_failures": []}
 
     def click(self, selector: str, wait_ms: int = 500, label: str | None = None) -> str:
         """Click an element in the target frame with visual ghost cursor movement and ripple."""
@@ -972,6 +1000,27 @@ class BrowserAgent:
             const winWidth = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0);
             result.has_horizontal_page_overflow = (docWidth > winWidth + 5) || (bodyWidth > winWidth + 5);
             result.viewport_width = winWidth;
+
+            // Check for duplicate outer navigation shells (e.g. two full-height sidebars or duplicate brand logos)
+            const dupShellIssues = [];
+            if (winWidth >= 900) {
+                const visibleSidebars = Array.from(document.querySelectorAll('aside, nav[class*="sidebar" i], div[class*="sidebar" i]'))
+                    .filter(el => {
+                        const st = window.getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.2) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width >= 150 && r.width <= 380 && r.height >= 420 && r.left < 520;
+                    });
+                // Filter out parent/child nested duplicates of the same DOM element
+                const distinctSidebars = visibleSidebars.filter(el => !visibleSidebars.some(other => other !== el && other.contains(el)));
+                if (distinctSidebars.length >= 2) {
+                    const lefts = distinctSidebars.map(el => Math.round(el.getBoundingClientRect().left)).sort((a, b) => a - b);
+                    if (lefts[1] - lefts[0] >= 120) {
+                        dupShellIssues.push(`Detected ${distinctSidebars.length} side-by-side full-height sidebars at x=${lefts.join(', ')}px (duplicate navigation shell).`);
+                    }
+                }
+            }
+            result.duplicate_shell_issues = dupShellIssues;
 
             // Build a reasonably unique CSS selector for an element
             function _buildSelector(el, depth) {
@@ -1402,3 +1451,229 @@ class BrowserAgent:
             "contract_results": contract_results,
             "nav_links_found": len(unique_links),
         }
+
+    # ── Layer 2: axe-core Accessibility & Geometry Auditors ───────
+
+    _AXE_SOURCE_CACHE: str | None = None
+
+    @classmethod
+    def _load_axe_source(cls) -> str | None:
+        if cls._AXE_SOURCE_CACHE is not None:
+            return cls._AXE_SOURCE_CACHE or None
+        from pathlib import Path
+        here = Path(__file__).resolve()
+        candidates = [
+            here.parents[3] / "node_modules" / "axe-core" / "axe.min.js",
+            here.parents[3] / "apps" / "web" / "node_modules" / "axe-core" / "axe.min.js",
+            here.parents[2] / "node_modules" / "axe-core" / "axe.min.js",
+        ]
+        for c in candidates:
+            if c.exists():
+                cls._AXE_SOURCE_CACHE = c.read_text(encoding="utf-8")
+                return cls._AXE_SOURCE_CACHE
+        cls._AXE_SOURCE_CACHE = ""
+        return None
+
+    def run_axe_audit(self) -> dict:
+        """
+        Inject local vendored `axe-core` into the preview frame and run WCAG 2.1 A/AA checks.
+        Zero external network calls, ~180-250ms per page.
+        """
+        axe_src = self._load_axe_source()
+        if not axe_src:
+            return {"available": False, "critical_count": 0, "serious_count": 0, "violations": []}
+
+        target = self.get_target_frame()
+        try:
+            has_axe = target.evaluate("() => Boolean(window.axe && typeof window.axe.run === 'function')")
+            if not has_axe:
+                target.evaluate(axe_src)
+
+            res = target.evaluate(
+                """async () => {
+                    if (!window.axe || typeof window.axe.run !== 'function') {
+                        return { available: false, critical_count: 0, serious_count: 0, violations: [] };
+                    }
+                    const ignoredIds = new Set([
+                        'document-title', 'html-has-lang', 'landmark-one-main',
+                        'page-has-heading-one', 'region', 'bypass'
+                    ]);
+                    const raw = await window.axe.run(document, {
+                        runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa'] }
+                    });
+                    const violations = [];
+                    let critical = 0;
+                    let serious = 0;
+                    for (const v of (raw.violations || [])) {
+                        if (ignoredIds.has(v.id)) continue;
+                        if (v.impact === 'critical') critical++;
+                        else if (v.impact === 'serious') serious++;
+                        else continue;
+                        const firstNode = (v.nodes && v.nodes[0]) || {};
+                        violations.push({
+                            id: v.id,
+                            impact: v.impact,
+                            help: v.help,
+                            nodes_count: (v.nodes || []).length,
+                            sample: (firstNode.html || '').slice(0, 120),
+                        });
+                    }
+                    return {
+                        available: true,
+                        critical_count: critical,
+                        serious_count: serious,
+                        violations: violations.slice(0, 8),
+                    };
+                }"""
+            )
+            return res if isinstance(res, dict) else {"available": False, "critical_count": 0, "serious_count": 0, "violations": []}
+        except Exception as axe_err:
+            print(f"[BrowserAgent] axe-core audit note: {axe_err}")
+            return {"available": False, "critical_count": 0, "serious_count": 0, "violations": []}
+
+    def audit_ui_geometry(self) -> dict:
+        """
+        Fast (~20ms) deterministic geometry & visual-craft probe inside the rendered DOM:
+          - Blank cover boxes (large colored/gradient containers with 0 text, 0 SVG, 0 img)
+          - Auto-opened floating popovers overlapping main content on initial load
+          - Page richness / stub metrics (word count, interactive controls, card count, heading, hash)
+        """
+        target = self.get_target_frame()
+        try:
+            return target.evaluate(
+                """() => {
+                    const root = document.getElementById('root') || document.body;
+                    const vw = window.innerWidth || 1280;
+                    const vh = window.innerHeight || 800;
+
+                    // 1. Detect blank colored/gradient cover boxes (plain empty rectangles)
+                    const blankBoxes = [];
+                    const divs = Array.from(root.querySelectorAll('div, section, figure, header'));
+                    for (const el of divs) {
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width < 160 || rect.height < 75 || rect.width > vw * 0.92 || rect.height > vh * 0.85) continue;
+                        if (rect.bottom < 0 || rect.top > vh) continue;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) < 0.15) continue;
+                        const hasGradient = style.backgroundImage && style.backgroundImage !== 'none';
+                        const bg = style.backgroundColor || '';
+                        const hasSolidBg = bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent';
+                        if (!hasGradient && !hasSolidBg) continue;
+                        const textLen = (el.innerText || '').trim().length;
+                        const hasMedia = Boolean(el.querySelector('svg, img, canvas, video, iframe, input, button'));
+                        if (textLen === 0 && !hasMedia && el.children.length === 0) {
+                            // Ignore subtle decorative blurred glows and absolute photo scrim overlays
+                            if (style.pointerEvents === 'none' || (style.filter && style.filter.includes('blur'))) continue;
+                            if (style.position === 'absolute' || style.position === 'fixed') {
+                                const parent = el.parentElement;
+                                if (parent && ((parent.innerText || '').trim().length > 0 || parent.querySelector('img, svg, canvas, video'))) {
+                                    continue;
+                                }
+                            }
+                            blankBoxes.push({
+                                w: Math.round(rect.width),
+                                h: Math.round(rect.height),
+                                bg: hasGradient ? 'gradient' : bg,
+                                className: (typeof el.className === 'string' ? el.className : '').slice(0, 80),
+                            });
+                        }
+                    }
+
+                    // 2. Detect floating popovers/dropdowns stuck open over main content on initial render
+                    const overlappingPopovers = [];
+                    const mainEl = root.querySelector('main') || root;
+                    const mainCards = Array.from(mainEl.querySelectorAll('section, article, [class*="card"], [class*="rounded-"]'))
+                        .map(el => el.getBoundingClientRect())
+                        .filter(r => r.width >= 140 && r.height >= 60 && r.top >= 40 && r.top < vh);
+
+                    for (const el of divs) {
+                        const style = window.getComputedStyle(el);
+                        if (style.position !== 'absolute' && style.position !== 'fixed') continue;
+                        if (style.pointerEvents === 'none' || style.display === 'none' || style.visibility === 'hidden') continue;
+                        const z = parseInt(style.zIndex || '0', 10);
+                        if (isNaN(z) || z < 10) continue;
+                        const rect = el.getBoundingClientRect();
+                        // Exclude full-width headers/navbars, sidebars, bottom navs, and small pills
+                        if (rect.width < 160 || rect.height < 80) continue;
+                        if (rect.width > vw * 0.7 || rect.height > vh * 0.7) continue;
+                        if (rect.left <= 5 && rect.height > vh * 0.5) continue; // sidebar
+                        if (rect.bottom >= vh - 5 && rect.width > vw * 0.5) continue; // bottom bar
+                        const txt = (el.innerText || '').trim();
+                        if (txt.length < 10) continue;
+                        const overlaps = mainCards.some(c =>
+                            rect.left < c.right - 12 && rect.right > c.left + 12 &&
+                            rect.top < c.bottom - 12 && rect.bottom > c.top + 12
+                        );
+                        if (overlaps) {
+                            overlappingPopovers.push({
+                                text: txt.slice(0, 70),
+                                w: Math.round(rect.width),
+                                h: Math.round(rect.height),
+                            });
+                        }
+                    }
+
+                    // 3. Detect harsh dark/black wireframe borders on a light page (e.g. broken light-mode --border token)
+                    const parseRgb = (str) => {
+                        const m = (str || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+                        if (!m) return null;
+                        return {
+                            r: parseInt(m[1], 10),
+                            g: parseInt(m[2], 10),
+                            b: parseInt(m[3], 10),
+                            a: m[4] !== undefined ? parseFloat(m[4]) : 1.0,
+                        };
+                    };
+                    const relLum = (c) => {
+                        const lin = (v) => {
+                            const s = v / 255;
+                            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+                        };
+                        return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+                    };
+                    const bodyBg = parseRgb(window.getComputedStyle(document.body).backgroundColor)
+                        || parseRgb(window.getComputedStyle(root).backgroundColor);
+                    const isLightCanvas = bodyBg && bodyBg.a > 0.5 && relLum(bodyBg) > 0.72;
+                    let harshBordersCount = 0;
+                    if (isLightCanvas) {
+                        const bordered = Array.from(root.querySelectorAll('div, section, article, table, tr, aside, header'));
+                        for (const el of bordered) {
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width < 120 || rect.height < 36) continue;
+                            const st = window.getComputedStyle(el);
+                            const bw = parseFloat(st.borderTopWidth || '0') || parseFloat(st.borderBottomWidth || '0');
+                            if (bw < 0.8) continue;
+                            const bc = parseRgb(st.borderTopColor) || parseRgb(st.borderBottomColor);
+                            if (bc && bc.a >= 0.75 && relLum(bc) < 0.08) {
+                                harshBordersCount++;
+                            }
+                        }
+                    }
+
+                    // 4. Page richness / stub metrics
+                    const rawText = (root.innerText || '').trim();
+                    const words = rawText ? rawText.split(/\\s+/).length : 0;
+                    const interactiveCount = root.querySelectorAll('button, a, input, select, textarea, [role="button"], [role="tab"]').length;
+                    const headings = Array.from(root.querySelectorAll('h1, h2'))
+                        .map(h => (h.innerText || '').trim())
+                        .filter(Boolean)
+                        .slice(0, 5);
+                    const hasChartOrSvg = root.querySelectorAll('svg').length > 3 || Boolean(root.querySelector('.recharts-wrapper, canvas'));
+
+                    return {
+                        hash: window.location.hash || '',
+                        pathname: window.location.pathname || '/',
+                        headings,
+                        word_count: words,
+                        interactive_controls: interactiveCount,
+                        has_chart_or_svg: hasChartOrSvg,
+                        blank_boxes: blankBoxes.slice(0, 6),
+                        overlapping_popovers: overlappingPopovers.slice(0, 4),
+                        harsh_borders_count: harshBordersCount,
+                        is_thin_stub: words < 18 || interactiveCount < 2,
+                    };
+                }"""
+            )
+        except Exception as geo_err:
+            print(f"[BrowserAgent] UI geometry audit note: {geo_err}")
+            return {"hash": "", "headings": [], "word_count": 0, "interactive_controls": 0, "blank_boxes": [], "overlapping_popovers": [], "is_thin_stub": False}

@@ -184,18 +184,33 @@ if (typeof window !== "undefined") {
   // Helper to apply route changes inside the Sandpack iframe
   function applyForgeRouteChange(targetRoute, targetLabel) {
     if (!targetRoute) return;
+    const normalizedRoute = targetRoute.startsWith('/') ? targetRoute : '/' + targetRoute;
+    const usesHashRouter = Boolean(document.querySelector('a[href^="#/"]')) || window.location.hash.startsWith('#/');
+
     try {
-      if (window.location.pathname !== targetRoute) {
-        window.history.pushState({ route: targetRoute }, '', targetRoute);
+      const nextHash = '#' + normalizedRoute;
+      if (window.location.hash !== nextHash) {
+        window.location.hash = nextHash;
       }
     } catch (_) {}
 
-    window.dispatchEvent(new CustomEvent('forge-route-change', {
-      detail: { route: targetRoute, path: targetRoute, label: targetLabel }
-    }));
-    window.dispatchEvent(new PopStateEvent('popstate', { state: { route: targetRoute } }));
+    if (!usesHashRouter) {
+      try {
+        if (window.location.pathname !== normalizedRoute) {
+          window.history.pushState({ route: normalizedRoute }, '', normalizedRoute + '#' + normalizedRoute);
+        }
+      } catch (_) {}
+    }
 
-    // DOM click fallback for tab/screen state buttons
+    window.dispatchEvent(new CustomEvent('forge-route-change', {
+      detail: { route: normalizedRoute, path: normalizedRoute, label: targetLabel }
+    }));
+    window.dispatchEvent(new PopStateEvent('popstate', { state: { route: normalizedRoute } }));
+
+    // Skip legacy DOM-click fallback when react-router-dom HashRouter handles the hash directly
+    if (usesHashRouter) return;
+
+    // DOM click fallback for legacy tab/screen state buttons
     setTimeout(() => {
       const cleanRoute = (targetRoute || '').replace(/^\\//, '').toLowerCase().trim();
       const cleanLabel = (targetLabel || '').toLowerCase().trim();
@@ -276,11 +291,43 @@ root.render(
   sandpackFiles['/src/index.js'] = { code: createEntryCode(srcMainApp, srcCss), active: false };
   sandpackFiles['/src/index.tsx'] = { code: createEntryCode(srcMainApp, srcCss), active: false };
 
-  // Ensure index.css is imported if present, stripping raw @tailwind directives (Tailwind CDN is already loaded in index.html)
-  // and inlining the project's custom CSS AFTER fallback :root tokens in index.html so project design tokens ALWAYS win.
+  // Helper: unwrap `@layer base|components|utilities { ... }` blocks so custom project classes
+  // (e.g. `.bg-brand-gradient`, `.shadow-card`) are not overridden by Tailwind Play CDN's unlayered preflight.
+  const unwrapCssLayers = (css: string): string => {
+    let result = css;
+    const layerHeader = /@layer\s+(?:base|components|utilities)\s*\{/gi;
+    let match: RegExpExecArray | null;
+    while ((match = layerHeader.exec(result)) !== null) {
+      const start = match.index;
+      const bodyStart = match.index + match[0].length;
+      let depth = 1;
+      let pos = bodyStart;
+      while (pos < result.length && depth > 0) {
+        if (result[pos] === '{') depth++;
+        else if (result[pos] === '}') depth--;
+        pos++;
+      }
+      if (depth === 0) {
+        const inner = result.slice(bodyStart, pos - 1);
+        result = result.slice(0, start) + inner + result.slice(pos);
+        layerHeader.lastIndex = start;
+      } else {
+        break;
+      }
+    }
+    return result;
+  };
+
+  // Ensure index.css is imported if present, stripping raw @tailwind directives (Tailwind CDN is already loaded in index.html),
+  // unwrapping @layer blocks so custom button/card utilities beat CDN preflight, and inlining AFTER fallback :root tokens.
   const rawProjectCss = sandpackFiles['/src/index.css']?.code || '';
-  const cleanedProjectCss = rawProjectCss
-    .replace(/^\s*@tailwind\s+(?:base|components|utilities)\s*;\s*$/gm, '')
+  const cleanedProjectCss = unwrapCssLayers(
+    rawProjectCss.replace(/^\s*@tailwind\s+(?:base|components|utilities)\s*;\s*$/gm, '')
+  )
+    .replace(
+      /(html\s*,\s*body\s*,\s*#root\s*\{[^}]*?)height\s*:\s*100%\s*;?/gi,
+      '$1min-height: 100vh;'
+    )
     .trim();
   if (sandpackFiles['/src/index.css']) {
     sandpackFiles['/src/index.css'] = {
@@ -319,15 +366,17 @@ root.render(
           var targetRoute = event.data.route || event.data.path;
           var targetLabel = event.data.label || '';
           if (targetRoute) {
+            var normalizedRoute = targetRoute.charAt(0) === '/' ? targetRoute : '/' + targetRoute;
             try {
-              if (window.location.pathname !== targetRoute) {
-                window.history.pushState({ route: targetRoute }, '', targetRoute);
+              var nextHash = '#' + normalizedRoute;
+              if (window.location.hash !== nextHash) {
+                window.location.hash = nextHash;
               }
             } catch (_) {}
             window.dispatchEvent(new CustomEvent('forge-route-change', {
-              detail: { route: targetRoute, path: targetRoute, label: targetLabel }
+              detail: { route: normalizedRoute, path: normalizedRoute, label: targetLabel }
             }));
-            window.dispatchEvent(new PopStateEvent('popstate', { state: { route: targetRoute } }));
+            window.dispatchEvent(new PopStateEvent('popstate', { state: { route: normalizedRoute } }));
           }
         }
       });

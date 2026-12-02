@@ -107,8 +107,12 @@ export interface PreviewToolbarProps {
 
   /** Generation versions history */
   versions?: ProjectVersion[];
-  /** Currently selected historical turn ID (null = latest) */
+  /** Currently selected historical turn ID (null = current active version) */
   activeTurnId?: string | null;
+  /** Currently active version number on the backend (tracks restored versions like v2 without minting v4) */
+  activeVersionNumber?: number | null;
+  /** Turn ID of the currently active version on the backend */
+  activeVersionTurnId?: string | null;
   /** Callback when user selects a version from history */
   onSelectVersion?: (turnId: string | null) => void;
 
@@ -135,6 +139,8 @@ export function PreviewToolbar({
   onPublish,
   versions,
   activeTurnId,
+  activeVersionNumber,
+  activeVersionTurnId,
   onSelectVersion,
   isLiveAgentStreaming = false,
   className,
@@ -149,18 +155,28 @@ export function PreviewToolbar({
   const viewMode = controlledViewMode ?? internalViewMode;
   const currentRoute = controlledRoute ?? internalRoute;
 
+  const currentHeadVersion = React.useMemo(() => {
+    if (!versions || versions.length === 0) return null;
+    if (activeVersionTurnId) {
+      return versions.find((v) => v.turn_id === activeVersionTurnId) || versions[versions.length - 1];
+    }
+    if (activeVersionNumber) {
+      return versions.find((v) => v.version === activeVersionNumber) || versions[versions.length - 1];
+    }
+    return versions[versions.length - 1];
+  }, [versions, activeVersionTurnId, activeVersionNumber]);
+
   const activeVersion = React.useMemo(() => {
     if (!versions || versions.length === 0) return null;
-    if (!activeTurnId) return versions[versions.length - 1];
-    return versions.find((v) => v.turn_id === activeTurnId) || versions[versions.length - 1];
-  }, [versions, activeTurnId]);
+    if (!activeTurnId) return currentHeadVersion;
+    return versions.find((v) => v.turn_id === activeTurnId) || currentHeadVersion;
+  }, [versions, activeTurnId, currentHeadVersion]);
 
   const isViewingOlderVersion = Boolean(
     activeTurnId &&
-    versions &&
-    versions.length > 0 &&
+    currentHeadVersion &&
     activeVersion &&
-    activeVersion.version < versions.length
+    activeVersion.turn_id !== currentHeadVersion.turn_id
   );
 
   const handleTabChange = (tab: PreviewTab) => {
@@ -302,7 +318,7 @@ export function PreviewToolbar({
               options={[
                 {
                   value: 'latest',
-                  label: `v${versions.length} (Latest)`,
+                  label: `v${currentHeadVersion?.version ?? versions.length} (Active)`,
                 },
                 ...versions.slice().reverse().map((v) => ({
                   value: v.turn_id,
@@ -327,7 +343,7 @@ export function PreviewToolbar({
                 >
                   <History size={13} className={isViewingOlderVersion ? 'text-amber-400' : 'text-neutral-400'} />
                   <span className="font-mono text-xs font-medium">
-                    {isViewingOlderVersion ? `v${activeVersion?.version}` : `v${versions.length}`}
+                    {isViewingOlderVersion ? `v${activeVersion?.version}` : `v${currentHeadVersion?.version ?? versions.length}`}
                   </span>
                   {isViewingOlderVersion && (
                     <span className="text-[10px] text-amber-400/90 font-sans hidden sm:inline">(History)</span>

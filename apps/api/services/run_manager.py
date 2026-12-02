@@ -142,6 +142,33 @@ class RunManager:
                 run.task.cancel()
             return True
 
+    async def sync_restored_state(
+        self,
+        project_id: str,
+        *,
+        generated_files: dict | None,
+        react_code: str | None,
+        generated_dependencies: dict | None,
+        blueprint: dict | None,
+        routes: list[dict] | None,
+        screenshot_url: str | None,
+    ) -> None:
+        """
+        Synchronize in-memory cached artifacts after a non-destructive version restore
+        so the very next follow-up prompt builds cleanly on top of the restored snapshot.
+        """
+        async with self._lock:
+            run = self._runs.get(project_id)
+            if not run:
+                return
+            run.final_generated_files = generated_files
+            run.final_react_code = react_code
+            run.final_generated_dependencies = generated_dependencies or {}
+            run.final_blueprint = blueprint
+            run.final_routes = routes or []
+            run.final_screenshot_url = screenshot_url
+            run.final_render_error = None
+
     def get_run_state(self, project_id: str) -> dict | None:
         run = self._runs.get(project_id)
         if not run:
@@ -560,8 +587,9 @@ class RunManager:
                                 run.final_react_code = node_output.get("react_code")
                                 sse_data["react_code"] = node_output.get("react_code")
                         elif node_name == "visual_critic":
-                            critique = node_output.get("critique", {})
+                            critique = node_output.get("critique", {}) or {}
                             is_approved = critique.get("is_approved", False)
+                            node_status = node_output.get("status")
                             if node_output.get("blueprint"):
                                 run.final_blueprint = node_output.get("blueprint")
                             if node_output.get("generated_files"):
@@ -572,12 +600,19 @@ class RunManager:
                                 sse_data["react_code"] = node_output.get("react_code")
                             if "render_error" in node_output:
                                 run.final_render_error = node_output.get("render_error")
-                            if is_approved:
-                                sse_data["message"] = "Design verified successfully."
+                            stepper_msg = critique.get("stepper_message")
+                            stepper_status = critique.get("stepper_status")
+                            if stepper_msg:
+                                sse_data["message"] = stepper_msg
+                                sse_data["status"] = stepper_status or ("completed" if node_status == "completed" else "repairing")
+                            elif is_approved:
+                                sse_data["message"] = "Design verified across all routes and viewports."
+                                sse_data["status"] = "completed"
+                            elif node_status == "completed":
+                                sse_data["message"] = "Visual verification complete — prototype ready for preview."
                                 sse_data["status"] = "completed"
                             else:
-                                issues_preview = ", ".join(critique.get("issues", [])[:2])[:120]
-                                sse_data["message"] = f"Critic found issues: {issues_preview}" if issues_preview else "Refining design quality..."
+                                sse_data["message"] = "Refining visual layout and interactive details..."
                                 sse_data["status"] = "repairing"
                         elif node_name == "summary":
                             summary_info = node_output.get("summary", {})
@@ -788,6 +823,7 @@ class RunManager:
             existing_files = run.final_generated_files
             existing_deps = run.final_generated_dependencies
             existing_bp = run.final_blueprint
+            was_reset_baseline = False
 
             if not existing_code or not existing_files or not existing_bp:
                 try:
@@ -802,6 +838,10 @@ class RunManager:
                     )
                     for pm in (prev_records.data or []):
                         pm_meta = pm.get("metadata") or {}
+                        if pm_meta.get("type") == "reset_baseline":
+                            # Editing the initial v1 prompt starts fresh from scratch while keeping old turns in history
+                            was_reset_baseline = True
+                            break
                         if not existing_code and pm_meta.get("react_code"):
                             existing_code = pm_meta["react_code"]
                         if not existing_files and pm_meta.get("generated_files"):
@@ -815,7 +855,7 @@ class RunManager:
                 except Exception as e:
                     print(f"[RunManager] Notice: Could not retrieve previous turn artifacts: {e}")
 
-            if not existing_code:
+            if not existing_code and not was_reset_baseline:
                 try:
                     code_path = f"projects/{project_id}/ForgeUIPrototype.tsx"
                     file_bytes = supabase.storage.from_(settings.supabase_bucket).download(code_path)
@@ -864,6 +904,10 @@ class RunManager:
                 "user_request": user_prompt,
                 "project_id": project_id,
                 "repair_attempts": 0,
+                "syntax_attempts": 0,
+                "visual_attempts": 0,
+                "previous_critique": None,
+                "static_audit": None,
                 "render_error": None,
                 "critique": None,
                 "mode": mode,

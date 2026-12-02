@@ -66,26 +66,50 @@ class MultiFileArtifact(BaseModel):
                 res[f.path] = f.content
         return res
 
+class RepairTicket(BaseModel):
+    file_path: str = Field(
+        description="Exact target project file path to create or modify (e.g. 'src/pages/Catalog.tsx', 'src/App.tsx', 'src/components/Sidebar.tsx')."
+    )
+    ticket_type: Literal["missing_page", "dead_link", "visual_defect", "contrast", "interactivity", "layout"] = Field(
+        default="visual_defect",
+        description="Category of defect so the orchestrator routes missing_page/dead_link to the Targeted Page Builder and visual/contrast/layout tickets to Visual Refiner."
+    )
+    severity: Literal["blocking", "polish"] = Field(
+        default="blocking",
+        description="'blocking' must be fixed before approval; 'polish' is advisory."
+    )
+    description: str = Field(description="Concise diagnosis of the defect or missing MVP requirement.")
+    exact_fix: str = Field(description="Concrete, actionable implementation instruction for this specific file.")
+
+
 class CriticEvaluation(BaseModel):
     completeness_score: int = Field(
         default=8,
-        description="Score 1-10: Does the UI implement all requested sections, pages, domain content, and features with real depth rather than a bare stub or thin placeholder?"
+        description="Score 1-10: Does the UI implement all requested sections, MVP pages, domain content, and features with real depth rather than stubs or dead links?"
     )
     visual_craft_score: int = Field(
         default=8,
-        description="Score 1-10: Typography hierarchy, visual balance, color contrast, spacing, polish, and clean responsive layout without clipping, overlap, or empty voids."
+        description="Score 1-10: Typography hierarchy, visual balance, color contrast, spacing, polish, and clean responsive layout without clipping, overlap, or blank empty boxes."
     )
     interactivity_and_motion_score: int = Field(
         default=8,
-        description="Score 1-10: Working interactive states/controls and faithful execution of any requested animations, transitions, or custom illustrations."
+        description="Score 1-10: Working interactive states/controls, working nav/nested routes, and faithful execution of any requested animations or custom illustrations."
+    )
+    page_scores: dict[str, int] = Field(
+        default_factory=dict,
+        description="Per-route quality score (1-10) for each inspected route (e.g. {'/': 9, '/catalog': 8, '/quizzes': 7})."
     )
     missing_requirements: list[str] = Field(
         default_factory=list,
-        description="Concrete requirements, sections, features, or visual elements from the user prompt or blueprint that are missing, stubbed, or overly minimal. Empty list only when fully satisfied."
+        description="Concrete requirements, MVP pages, dead nav links, features, or visual elements from the user prompt or blueprint that are missing, stubbed, or overly minimal. Empty list only when fully satisfied."
     )
-    is_approved: bool = Field(description="True ONLY if the UI is complete, visually polished, free of broken elements/overflow, and faithfully satisfies the user request and blueprint (all scores >= 7 and missing_requirements empty). False if half-baked, stubbed, visually broken, or missing requested elements.")
+    is_approved: bool = Field(description="True ONLY if the UI is complete across all MVP pages, visually polished, free of dead links/broken elements/overflow, and faithfully satisfies the user request (all scores >= 7 and missing_requirements empty).")
     issues: list[str] = Field(description="A list of specific visual, completeness, or functional issues found.")
-    repair_instructions: str = Field(description="Concrete, file-specific instructions for the refiner on exactly what to expand, fix, or restyle.")
+    repair_tickets: list[RepairTicket] = Field(
+        default_factory=list,
+        description="Structured per-file repair tickets for every blocking issue or missing page."
+    )
+    repair_instructions: str = Field(description="Concrete, file-specific instructions for the refiner/page-builder on exactly what to expand, create, fix, or restyle.")
 
 
 class SummaryOutput(BaseModel):
@@ -528,6 +552,30 @@ class WorkerResult(TypedDict):
     open_questions: list[str]
 
 
+class MVPPageSpec(BaseModel):
+    id: str = Field(description="Short snake_case slug, e.g. 'dashboard', 'catalog', 'my_courses', 'course_player', 'quizzes', 'settings', 'login'.")
+    path: str = Field(description="Exact react-router-dom path, e.g. '/', '/catalog', '/courses', '/courses/:id', '/quizzes', '/settings', '/login'.")
+    nav_label: str | None = Field(
+        default=None,
+        description="Sidebar/navbar link label for top-level navigable pages (e.g. 'Dashboard', 'All Courses', 'My Courses', 'Quizzes', 'Settings'). Set null for nested detail routes ('/courses/:id') or full-screen auth ('/login')."
+    )
+    file_path: str = Field(description="Exact TSX page file path, e.g. 'src/pages/Dashboard.tsx', 'src/pages/Catalog.tsx'.")
+    component_name: str = Field(description="PascalCase React component name, e.g. 'Dashboard', 'Catalog', 'CoursePlayer'.")
+    uses_layout: bool = Field(
+        default=True,
+        description="True for workspace pages rendered inside the shared <Layout /> <Outlet /> shell; False for full-screen standalone routes like '/login'."
+    )
+    purpose: str = Field(description="One concise sentence explaining what the user accomplishes on this page.")
+    required_sections: list[str] = Field(
+        default_factory=list,
+        description="Concrete UI sections/widgets that MUST be rendered on this page (e.g. ['Hero welcome banner + weekly study Recharts spline', '4 KPI metric cards', 'Continue Learning cards with progress bars'])."
+    )
+    interactive_flows: list[str] = Field(
+        default_factory=list,
+        description="Concrete user interactions and state mutations on this page (e.g. ['Filter courses by category/level', 'Click Enroll to add course to My Courses', 'Click card to navigate to /courses/:id'])."
+    )
+
+
 class ProjectBlueprint(BaseModel):
     app_name: str = Field(
         default="",
@@ -541,12 +589,22 @@ class ProjectBlueprint(BaseModel):
 
     visual_metaphor: str = Field(
         default="",
-        description="Optional storytelling, ambient motion, or illustrated visual motif requested by the user, kept strictly separate from the product's brand name and logo. Leave empty if none is requested."
+        description="Leave EMPTY STRING ('') by default! Populate ONLY if the user explicitly requested a decorative character, mascot, ambient scene, or animated illustration (e.g. 'swimming dolphin', 'floating rocket'). NEVER invent one for standard apps or dashboards."
+    )
+
+    mvp_pages: list[MVPPageSpec] = Field(
+        default_factory=list,
+        description="Complete, exhaustive executable list of EVERY MVP page in this product. Every sidebar/navbar link in the app MUST correspond 1:1 to a real entry here (ZERO dead links). For multi-page web apps (LMS, SaaS, CRM, e-commerce), enumerate all essential end-to-end screens (typically 5-8 pages including Home/Dashboard, All-Items Catalog/Browse, User Collection/My Items, Nested Detail Workspace '/items/:id', secondary core modules, Settings, and Login when account-based). For marketing/landing pages, keep 1-3 focused pages."
     )
 
     sections_spec: list[str] = Field(
         default_factory=list,
         description="Section-by-section or view-by-view specification detailing headings, domain content depth, interactive controls/states, and visual/motion treatment tailored to the product."
+    )
+
+    user_flows: list[str] = Field(
+        default_factory=list,
+        description="Core end-to-end user journeys & nested navigation flows (e.g. Discover/Browse -> Create/Enroll -> Collection List with progress -> Click Item -> Nested Detail Workspace -> State Mutation, plus Sign Out -> Login/Sign-Up for account-based apps). Empty only for stateless single-view utilities."
     )
 
     palette_theme: str = Field(
@@ -598,13 +656,16 @@ class ForgeState(TypedDict, total=False):
     screenshot_url: str          # Supabase storage signed URL
     critique: dict               # The CriticEvaluation output
     previous_critique: dict      # Previous iteration's critique (for loop detection)
-    repair_attempts: int         # Loop counter
+    repair_attempts: int         # Combined legacy loop counter
+    syntax_attempts: int         # Dedicated syntax/compile fixer counter (independent from visual repairs)
+    visual_attempts: int         # Dedicated visual refiner counter (never starved by syntax fixes)
     repair_snapshot: dict | None # Files from before the current repair loop
     summary: dict                # The SummaryOutput (message and suggestions)
     attached_files: list[str]
     attached_images: list[dict]  # list of {"filename": str, "b64": str, "mime_type": str}
     render_error: str | None     # Render/compilation error from the sandbox
     visual_evidence: dict | None # Multi-screenshot audit from BrowserAgent
+    static_audit: dict | None    # Layer 1 esbuild + MVP coverage + dead-link audit
 
     messages: Annotated[
         list[AnyMessage],

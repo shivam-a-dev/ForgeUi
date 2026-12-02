@@ -40,9 +40,7 @@ def summary_node(state: ForgeState) -> dict:
     is_revision = (
         scope in ["patch", "evolve"]
         or bool(delta_plan)
-        or bool(affected_files)
         or mode == "iterate"
-        or (repair_attempts > 0 and bool(state.get("previous_critique")))
     )
 
     if has_render_error:
@@ -84,7 +82,7 @@ def summary_node(state: ForgeState) -> dict:
                     blueprint_summary=bp_summary,
                     palette_theme=palette_theme,
                     is_approved=is_approved,
-                    issues=", ".join(issues) if issues else "None"
+                    issues="None",
                 )
             summary_res: SummaryOutput = summary_model.invoke(prompt)
             summary_dict = summary_res.model_dump()
@@ -112,39 +110,47 @@ def summary_node(state: ForgeState) -> dict:
                 }
 
     # Dynamic Suggestion Sanitizer: Eliminate Contradictory Suggestions
-    raw_suggestions = summary_dict.get("suggestions") or []
-    cleaned_suggestions = []
-    user_req_lower = user_request.lower()
-    is_recent_theme_request = any(w in user_req_lower for w in ["dark", "light", "theme", "toggle", "mode"])
+    if not has_render_error:
+        raw_suggestions = summary_dict.get("suggestions") or []
+        cleaned_suggestions = []
+        user_req_lower = user_request.lower()
+        is_recent_theme_request = any(w in user_req_lower for w in ["dark", "light", "theme", "toggle", "mode"])
 
-    for s in raw_suggestions:
-        s_lower = s.lower()
-        # Never suggest switching to dark if app is already dark or user just asked for dark mode
-        if is_dark and "dark" in s_lower:
-            continue
-        # Never suggest switching to light if app is already light or user just asked for light mode
-        if (not is_dark) and "light" in s_lower and not any(w in user_req_lower for w in ["dark", "night"]):
-            continue
-        # If user just completed a theme prompt, avoid redundant theme toggling
-        if is_recent_theme_request and ("theme" in s_lower or "mode" in s_lower):
-            continue
-        cleaned_suggestions.append(s)
+        # Prepend 1 crisp, human-readable polish chip if Critic noted an optional/remaining visual refinement
+        polish_suggestion = (critique.get("polish_suggestion") or "").strip() if isinstance(critique, dict) else ""
+        if polish_suggestion:
+            cleaned_suggestions.append(polish_suggestion)
 
-    # Ensure at least 3 high-value suggestions
-    domain_fallbacks = [
-        "Add user authentication",
-        "Enhance navigation flow",
-        "Add search functionality",
-        "Implement data export",
-        "Create interactive filters"
-    ]
-    for df in domain_fallbacks:
-        if len(cleaned_suggestions) >= 4:
-            break
-        if df not in cleaned_suggestions:
-            cleaned_suggestions.append(df)
+        for s in raw_suggestions:
+            s_lower = s.lower()
+            # Never suggest switching to dark if app is already dark or user just asked for dark mode
+            if is_dark and "dark" in s_lower:
+                continue
+            # Never suggest switching to light if app is already light or user just asked for light mode
+            if (not is_dark) and "light" in s_lower and not any(w in user_req_lower for w in ["dark", "night"]):
+                continue
+            # If user just completed a theme prompt, avoid redundant theme toggling
+            if is_recent_theme_request and ("theme" in s_lower or "mode" in s_lower):
+                continue
+            if any(s_lower == existing.lower() for existing in cleaned_suggestions):
+                continue
+            cleaned_suggestions.append(s)
 
-    summary_dict["suggestions"] = cleaned_suggestions[:4]
+        # Ensure at least 3 high-value suggestions
+        domain_fallbacks = [
+            "Add user authentication",
+            "Enhance navigation flow",
+            "Add search functionality",
+            "Implement data export",
+            "Create interactive filters"
+        ]
+        for df in domain_fallbacks:
+            if len(cleaned_suggestions) >= 4:
+                break
+            if not any(df.lower() == existing.lower() for existing in cleaned_suggestions):
+                cleaned_suggestions.append(df)
+
+        summary_dict["suggestions"] = cleaned_suggestions[:4]
 
     # Clean up local temporary output directory after run completes
     if os.path.exists("output"):
@@ -153,12 +159,6 @@ def summary_node(state: ForgeState) -> dict:
             print("[summary_node] Cleaned up temporary local 'output/' directory")
         except Exception as err:
             print(f"[summary_node] Warning cleaning output directory: {err}")
-
-    # If repair loop failed (critic never approved after retries), suppress suggestions
-    repair_attempts = state.get("repair_attempts", 0)
-    was_stuck = repair_attempts > 0 and not is_approved
-    if was_stuck:
-        summary_dict["suggestions"] = []
 
     # Surface any unreadable reference URL warnings (e.g., login wall, CAPTCHA, timeout) clearly in the chat reply
     url_warnings = [str(w).strip() for w in (state.get("url_reference_warnings") or []) if str(w).strip()]

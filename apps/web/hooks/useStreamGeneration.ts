@@ -2,7 +2,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { GraphUpdateEvent, ChatTurn, RouteOption } from '../lib/types';
-import { getProjectHistory, getGenerationStatus } from '../lib/api';
+import { getProjectHistory, getGenerationStatus, restoreProjectVersion, prepareEditTurn } from '../lib/api';
 import { useGenerationStore } from '../store/generationStore';
 import { streamService } from '../services/streamService';
 
@@ -11,6 +11,7 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
   const [localProjectFiles, setLocalProjectFiles] = useState<string[]>([]);
   const [localSuggestions, setLocalSuggestions] = useState<string[]>([]);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [isRestoring, setIsRestoring] = useState<boolean>(false);
 
   // Reset local state on project switch
   useEffect(() => {
@@ -298,6 +299,46 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
 
     // 3. Fallback: Parse from generatedFiles structure or views
     if (generatedFiles && Object.keys(generatedFiles).length > 0) {
+      const appCode = generatedFiles['src/App.tsx'] || generatedFiles['/src/App.tsx'] || '';
+
+      // 3a. Parse real react-router-dom <Route path="/..." /> definitions from App.tsx
+      if (appCode) {
+        const routeMatches = Array.from(
+          appCode.matchAll(/<Route\b[^>]*\bpath=["']([^"']+)["']/g)
+        );
+        if (routeMatches.length > 0) {
+          const seenPaths = new Set<string>();
+          const fromRouter: RouteOption[] = [];
+          for (const m of routeMatches) {
+            const rawPath = (m[1] || '').trim();
+            if (!rawPath || rawPath === '*' || rawPath.includes(':') || rawPath.includes('*')) continue;
+            const normPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+            if (seenPaths.has(normPath)) continue;
+            seenPaths.add(normPath);
+            const label =
+              normPath === '/'
+                ? 'Overview'
+                : normPath
+                    .replace(/^\//, '')
+                    .split(/[-_/]+/)
+                    .filter(Boolean)
+                    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+                    .join(' ');
+            fromRouter.push({
+              path: normPath,
+              label,
+              ...(normPath === '/' ? { hasInspect: true } : {}),
+            });
+          }
+          if (fromRouter.length > 0) {
+            if (!fromRouter.some((r) => r.path === '/')) {
+              fromRouter.unshift({ path: '/', label: 'Overview', hasInspect: true });
+            }
+            return fromRouter;
+          }
+        }
+      }
+
       const derived: RouteOption[] = [];
       const fileKeys = Object.keys(generatedFiles);
 
@@ -324,7 +365,6 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
       }
 
       // Check App.tsx for `currentScreen === '...'` or `activeTab === '...'`
-      const appCode = generatedFiles['src/App.tsx'] || generatedFiles['/src/App.tsx'] || '';
       if (appCode) {
         const screenMatches = Array.from(
           appCode.matchAll(/(?:currentScreen|activeTab|screen|view)\s*===?\s*['"]([a-zA-Z0-9_-]+)['"]/g)
@@ -433,12 +473,102 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
     [projectId]
   );
 
+  const restoreVersion = useCallback(
+    async (turnId?: string) => {
+      if (!projectId || isGenerating || isRestoring) return;
+      setIsRestoring(true);
+      try {
+        const restored = await restoreProjectVersion(projectId, turnId);
+        // Immediately flip preview artifacts to the restored snapshot (hits warm Vite bundle cache)
+        useGenerationStore.getState().setArtifacts(projectId, {
+          reactCode: restored.react_code ?? undefined,
+          generatedFiles: restored.generated_files,
+          generatedDependencies: restored.generated_dependencies || {},
+          routes: restored.routes || [],
+          screenshotUrl: restored.screenshot_url ?? undefined,
+          suggestions: [],
+        });
+        setLocalSuggestions([]);
+        setActiveTurnId(null);
+        // Refresh full history from server first so timeline never flickers, then align Zustand store
+        await queryClient.refetchQueries({ queryKey: ['project-history', projectId] });
+        useGenerationStore.getState().applyRestoredVersion(projectId, {
+          reactCode: restored.react_code ?? null,
+          generatedFiles: restored.generated_files,
+          generatedDependencies: restored.generated_dependencies || {},
+          routes: restored.routes || [],
+          screenshotUrl: restored.screenshot_url ?? null,
+        });
+      } catch (err) {
+        console.error(`[useStreamGeneration] Failed to restore version for ${projectId}:`, err);
+      } finally {
+        setIsRestoring(false);
+      }
+    },
+    [projectId, isGenerating, isRestoring, queryClient]
+  );
+
+  const editAndResendTurn = useCallback(
+    async (
+      turnId: string,
+      editedPrompt: string,
+      attachedFiles: string[] = [],
+      mode: 'plan' | 'build' = 'plan'
+    ) => {
+      const trimmed = editedPrompt.trim();
+      if (!projectId || !trimmed || isGenerating || isRestoring) return;
+      setIsRestoring(true);
+      try {
+        const prep = await prepareEditTurn(projectId, turnId);
+        setLocalSuggestions([]);
+        setActiveTurnId(null);
+
+        if (prep.mode === 'restored_before' && prep.generated_files) {
+          useGenerationStore.getState().setArtifacts(projectId, {
+            reactCode: prep.react_code ?? undefined,
+            generatedFiles: prep.generated_files,
+            generatedDependencies: prep.generated_dependencies || {},
+            routes: prep.routes || [],
+            screenshotUrl: prep.screenshot_url ?? undefined,
+            suggestions: [],
+          });
+          await queryClient.refetchQueries({ queryKey: ['project-history', projectId] });
+          useGenerationStore.getState().applyRestoredVersion(projectId, {
+            reactCode: prep.react_code ?? null,
+            generatedFiles: prep.generated_files,
+            generatedDependencies: prep.generated_dependencies || {},
+            routes: prep.routes || [],
+            screenshotUrl: prep.screenshot_url ?? null,
+          });
+        } else {
+          await queryClient.refetchQueries({ queryKey: ['project-history', projectId] });
+          useGenerationStore.getState().applyRestoredVersion(projectId, {
+            reactCode: null,
+            generatedFiles: null,
+            generatedDependencies: {},
+            routes: [],
+            screenshotUrl: null,
+          });
+        }
+      } catch (err) {
+        console.error(`[useStreamGeneration] Failed to revert before editing turn ${turnId}:`, err);
+        setIsRestoring(false);
+        return;
+      }
+      setIsRestoring(false);
+      // Immediately send the edited prompt on top of the reverted state
+      await streamService.startGeneration(projectId, trimmed, attachedFiles, mode);
+    },
+    [projectId, isGenerating, isRestoring, queryClient]
+  );
+
   return {
     chatTurns,
     events,
     projectFiles,
     addProjectFile,
     isGenerating,
+    isRestoring,
     isLoadingHistory,
     projectTitle: runState?.projectTitle || projectHistory?.title || null,
     error,
@@ -448,6 +578,8 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
     retryGeneration,
     stopGeneration,
     resumeGeneration,
+    restoreVersion,
+    editAndResendTurn,
     clarification: runState?.clarification || null,
     screenshotUrl,
     reactCode,
@@ -457,5 +589,7 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
     setActiveTurnId,
     routes,
     versions: projectHistory?.versions || [],
+    activeVersionNumber: projectHistory?.active_version ?? null,
+    activeVersionTurnId: projectHistory?.active_version_turn_id ?? null,
   };
 }

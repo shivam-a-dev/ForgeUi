@@ -19,8 +19,10 @@ multimodal_synthesizer_model = critic_vision_model.with_structured_output(Projec
 def synthesize_node(state: ForgeState) -> dict:
     results = state.get("worker_results", [])
     attached_images = state.get("attached_images") or []
-    formatted = _format_worker_results(results)
-    user_content = f"User request:\n{state.get('sanitized_request', '') or state.get('user_request', '')}\n\nSpecialist findings:\n{formatted}"
+    user_content = f"User request:\n{state.get('sanitized_request', '') or state.get('user_request', '')}"
+    if results:
+        formatted = _format_worker_results(results)
+        user_content += f"\n\nSpecialist findings:\n{formatted}"
 
     ref_visual_lang = state.get("reference_visual_language")
     if ref_visual_lang:
@@ -53,11 +55,63 @@ def synthesize_node(state: ForgeState) -> dict:
         ])
     bp_dict = blueprint.model_dump()
 
-    # Keep sections_spec cohesive (max 7) so codegen stays fast, complete, and under token/time budgets
-    if isinstance(bp_dict.get("sections_spec"), list) and len(bp_dict["sections_spec"]) > 7:
-        bp_dict["sections_spec"] = bp_dict["sections_spec"][:7]
+    # Keep sections_spec cohesive (max 8) and normalize mvp_pages / routes / pages cleanly
+    if isinstance(bp_dict.get("sections_spec"), list) and len(bp_dict["sections_spec"]) > 8:
+        bp_dict["sections_spec"] = bp_dict["sections_spec"][:8]
 
-    # Ensure routes is populated from pages if model left it empty
+    mvp_pages = bp_dict.get("mvp_pages") or []
+    if isinstance(mvp_pages, list) and len(mvp_pages) > 0:
+        # Cap at 9 pages to keep parallel batches fast and cohesive
+        mvp_pages = mvp_pages[:9]
+        seen_paths: set[str] = set()
+        normalized_mvp = []
+        for idx, p in enumerate(mvp_pages):
+            if not isinstance(p, dict):
+                continue
+            raw_path = (p.get("path") or "/").strip()
+            path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            comp = re.sub(r"[^a-zA-Z0-9]", "", p.get("component_name") or f"Page{idx+1}") or f"Page{idx+1}"
+            comp = comp[0].upper() + comp[1:]
+            fpath = (p.get("file_path") or f"src/pages/{comp}.tsx").strip().lstrip("/")
+            if not fpath.startswith("src/"):
+                fpath = f"src/pages/{comp}.tsx"
+            if not fpath.endswith(".tsx"):
+                fpath = f"{fpath}.tsx"
+            normalized_mvp.append({
+                "id": p.get("id") or re.sub(r"[^a-z0-9]+", "_", comp.lower()).strip("_"),
+                "path": path,
+                "nav_label": p.get("nav_label"),
+                "file_path": fpath,
+                "component_name": comp,
+                "uses_layout": bool(p.get("uses_layout", path != "/login")),
+                "purpose": p.get("purpose") or "",
+                "required_sections": p.get("required_sections") or [],
+                "interactive_flows": p.get("interactive_flows") or [],
+            })
+        bp_dict["mvp_pages"] = normalized_mvp
+
+        # Derive canonical routes & pages directly from mvp_pages so UI toolbar, sidebar, and critic stay 100% aligned
+        bp_dict["routes"] = [
+            {
+                "path": p["path"],
+                "label": p["nav_label"] or p["component_name"],
+            }
+            for p in normalized_mvp
+            if ":" not in p["path"] and "*" not in p["path"]
+        ]
+        bp_dict["pages"] = [
+            p["nav_label"] or p["component_name"]
+            for p in normalized_mvp
+        ]
+        print(
+            f"[synthesize_node] Planned {len(normalized_mvp)} executable MVP page(s): "
+            f"{[(p['path'], p['file_path']) for p in normalized_mvp]}"
+        )
+
+    # Ensure routes is populated from pages if model left mvp_pages & routes empty
     routes = bp_dict.get("routes") or []
     if not routes and bp_dict.get("pages"):
         derived_routes = []

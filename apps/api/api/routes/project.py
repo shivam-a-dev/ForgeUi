@@ -14,6 +14,8 @@ from api.schemas import (
     FileUploadResponse,
     CollectionCreateRequest,
     CollectionFileAddRequest,
+    RestoreVersionRequest,
+    PrepareEditRequest,
 )
 from config import get_settings
 from supabase import create_client
@@ -462,6 +464,10 @@ async def get_project_history(project_id: str):
 
         # Query messages table for full multi-turn chat history
         chat_turns = []
+        versions = []
+        active_version = None
+        active_version_turn_id = None
+        reset_positions: set[int] = set()
         try:
             msg_res = supabase.table("messages").select("*").eq("project_id", project_id).order("created_at", desc=False).execute()
             messages_data = msg_res.data or []
@@ -504,8 +510,16 @@ async def get_project_history(project_id: str):
                         "status": "completed",
                         "clarification": None,
                         "isClarificationResponse": False,
+                        "userCreatedAt": m.get("created_at"),
+                        "created_at": m.get("created_at"),
                     }
                 elif role == "assistant":
+                    if meta.get("type") == "reset_baseline":
+                        if current_turn:
+                            chat_turns.append(current_turn)
+                            current_turn = None
+                        reset_positions.add(len(chat_turns))
+                        continue
                     clean_content = content
                     if clean_content.lower().startswith("request blocked:"):
                         clean_content = clean_content[len("request blocked:"):].strip()
@@ -525,6 +539,7 @@ async def get_project_history(project_id: str):
                     )
 
                     is_clarification = meta.get("type") == "clarification"
+                    is_restore = meta.get("type") == "restore"
                     clarification_data = meta.get("clarification") if is_clarification else None
 
                     if is_error_message:
@@ -541,7 +556,28 @@ async def get_project_history(project_id: str):
                         error_val = None
                         suggestions_val = meta.get("suggestions", [])
 
-                    if not current_turn:
+                    if is_restore:
+                        if current_turn:
+                            chat_turns.append(current_turn)
+                            current_turn = None
+                        restored_from_v = meta.get("restored_from_version")
+                        current_turn = {
+                            "id": turn_id,
+                            "userPrompt": f"Restored v{restored_from_v}" if restored_from_v else "Restored version",
+                            "attachedFiles": [],
+                            "assistantMessage": clean_content,
+                            "steps": [],
+                            "suggestions": [],
+                            "status": "completed",
+                            "error": None,
+                            "clarification": None,
+                            "isRestore": True,
+                            "restoredFromVersion": restored_from_v,
+                            "restoredFromTurnId": meta.get("restored_from_turn_id"),
+                            "previousVersion": meta.get("previous_version"),
+                            "previousTurnId": meta.get("previous_turn_id"),
+                        }
+                    elif not current_turn:
                         current_turn = {
                             "id": turn_id,
                             "userPrompt": "UI Request",
@@ -574,9 +610,10 @@ async def get_project_history(project_id: str):
                     current_turn["generated_files"] = turn_files
                     current_turn["generated_dependencies"] = turn_deps
                     current_turn["routes"] = turn_routes
+                    current_turn["assistantCreatedAt"] = m.get("created_at")
                     current_turn["created_at"] = m.get("created_at")
 
-                    if turn_routes and not routes:
+                    if turn_routes:
                         routes = turn_routes
 
                     if turn_screenshot:
@@ -600,9 +637,16 @@ async def get_project_history(project_id: str):
                         t["status"] = "completed"
 
             # Build generation history versions list and assign version numbers
+            # Restore checkpoints point back to an existing version rather than minting a phantom newer vN
             versions = []
             v_num = 1
+            active_version = None
+            active_version_turn_id = None
             for turn in chat_turns:
+                if turn.get("isRestore"):
+                    active_version = turn.get("restoredFromVersion") or active_version
+                    active_version_turn_id = turn.get("restoredFromTurnId") or active_version_turn_id
+                    continue
                 if turn.get("generated_files") or turn.get("react_code"):
                     turn["version"] = v_num
                     versions.append({
@@ -614,7 +658,47 @@ async def get_project_history(project_id: str):
                         "files_count": len(turn.get("generated_files") or {}),
                         "summary_message": turn.get("assistantMessage"),
                     })
+                    active_version = v_num
+                    active_version_turn_id = turn.get("id")
                     v_num += 1
+
+            # Compute active branch via parent-chain tracking so any undone/reverted/superseded turns
+            # are marked `isReverted = True` (and automatically un-reverted if the user Redos/Restores them)
+            parent_map: dict[int, int | None] = {}
+            current_head_idx: int | None = None
+            for idx, turn in enumerate(chat_turns):
+                if idx in reset_positions:
+                    current_head_idx = None
+                if turn.get("isRestore"):
+                    target_tid = turn.get("restoredFromTurnId")
+                    target_ver = turn.get("restoredFromVersion")
+                    matched_idx = next(
+                        (
+                            j for j, cand in enumerate(chat_turns[:idx])
+                            if not cand.get("isRestore")
+                            and ((target_tid and cand.get("id") == target_tid) or (target_ver and cand.get("version") == target_ver))
+                        ),
+                        None,
+                    )
+                    if matched_idx is not None:
+                        current_head_idx = matched_idx
+                else:
+                    parent_map[idx] = current_head_idx
+                    current_head_idx = idx
+            if len(chat_turns) in reset_positions:
+                current_head_idx = None
+
+            active_branch_indices: set[int] = set()
+            cursor = current_head_idx
+            seen_guard: set[int] = set()
+            while cursor is not None and cursor not in seen_guard:
+                seen_guard.add(cursor)
+                active_branch_indices.add(cursor)
+                cursor = parent_map.get(cursor)
+
+            for idx, turn in enumerate(chat_turns):
+                if not turn.get("isRestore"):
+                    turn["isReverted"] = idx not in active_branch_indices
 
             # If a generation is currently active in the background, reflect it in chat_turns and status
             if run_manager.is_running(project_id):
@@ -741,7 +825,9 @@ async def get_project_history(project_id: str):
             "suggestions": suggestions,
             "files": uploaded_files,
             "chat_turns": chat_turns,
-            "versions": versions
+            "versions": versions,
+            "active_version": active_version,
+            "active_version_turn_id": active_version_turn_id,
         }
     except Exception as e:
         print(f"Failed to fetch history for project {project_id}: {e}")
@@ -947,3 +1033,411 @@ async def remove_file_from_collection(project_id: str, collection_id: str, filen
         return {"message": f"Removed '{filename}' from collection."}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to remove file from collection: {str(e)}")
+
+
+def _sync_restored_storage_bg(
+    project_id: str,
+    generated_files: dict | None,
+    react_code: str | None,
+    screenshot_url: str | None,
+) -> None:
+    """Best-effort background sync of restored files and baseline screenshot to Supabase Storage."""
+    try:
+        if react_code:
+            supabase.storage.from_(settings.supabase_bucket).upload(
+                f"projects/{project_id}/ForgeUIPrototype.tsx",
+                react_code.encode("utf-8"),
+                {"content-type": "text/plain", "upsert": "true"},
+            )
+        for fpath, fcode in (generated_files or {}).items():
+            if not isinstance(fcode, str):
+                continue
+            clean_fpath = fpath.lstrip("/")
+            supabase.storage.from_(settings.supabase_bucket).upload(
+                f"projects/{project_id}/generated/{clean_fpath}",
+                fcode.encode("utf-8"),
+                {"content-type": "text/plain", "upsert": "true"},
+            )
+        if screenshot_url and isinstance(screenshot_url, str) and screenshot_url.startswith("http"):
+            import urllib.request
+
+            with urllib.request.urlopen(screenshot_url, timeout=8) as resp:
+                img_bytes = resp.read()
+            if img_bytes:
+                supabase.storage.from_(settings.supabase_bucket).upload(
+                    f"projects/{project_id}/screenshots/screenshot.png",
+                    img_bytes,
+                    {"content-type": "image/png", "upsert": "true"},
+                )
+    except Exception as sync_err:
+        print(f"[Restore] Background storage sync note for {project_id}: {sync_err}")
+
+
+@router.post("/{project_id}/restore")
+async def restore_project_version(
+    project_id: str,
+    background_tasks: BackgroundTasks,
+    payload: RestoreVersionRequest = Body(default_factory=RestoreVersionRequest),
+):
+    """
+    Non-destructive Lovable-style version restore / Undo latest edit ($0 LLM cost).
+    Copies the target snapshot's full code, dependencies, blueprint, routes, and screenshot
+    into a new forward restore checkpoint so history is never lost and redo is always 1 click away.
+    """
+    if run_manager.is_running(project_id):
+        raise HTTPException(status_code=409, detail="Cannot restore while a generation is currently running.")
+
+    try:
+        msg_res = (
+            supabase.table("messages")
+            .select("*")
+            .eq("project_id", project_id)
+            .order("created_at", desc=False)
+            .execute()
+        )
+        messages_data = msg_res.data or []
+
+        # Reconstruct exact version list matching GET /{project_id}/history (only genuine edits get v1, v2, v3...)
+        versions_list: list[dict] = []
+        current_active: dict | None = None
+        pending_user_turn_id: str | None = None
+        v_num = 1
+
+        for m in messages_data:
+            role = m.get("role")
+            meta = m.get("metadata") or {}
+            msg_turn_id = meta.get("turn_id") or str(m["id"])
+
+            if role == "user":
+                if meta.get("type") == "clarification_response":
+                    continue
+                pending_user_turn_id = msg_turn_id
+            elif role == "assistant":
+                if meta.get("type") == "reset_baseline":
+                    current_active = None
+                    pending_user_turn_id = None
+                    continue
+                is_restore = meta.get("type") == "restore"
+                effective_turn_id = (
+                    msg_turn_id
+                    if (is_restore or meta.get("turn_id") or not pending_user_turn_id)
+                    else pending_user_turn_id
+                )
+                pending_user_turn_id = None
+
+                if is_restore:
+                    restored_tid = meta.get("restored_from_turn_id")
+                    restored_ver = meta.get("restored_from_version")
+                    matched = next(
+                        (v for v in versions_list if (restored_tid and v["turn_id"] == restored_tid) or (restored_ver and v["version"] == restored_ver)),
+                        None,
+                    )
+                    if matched:
+                        current_active = matched
+                    continue
+
+                if meta.get("generated_files") or meta.get("react_code"):
+                    entry = {
+                        "version": v_num,
+                        "turn_id": effective_turn_id,
+                        "meta": meta,
+                    }
+                    versions_list.append(entry)
+                    current_active = entry
+                    v_num += 1
+
+        if len(versions_list) < 2 or not current_active:
+            raise HTTPException(status_code=400, detail="No earlier version available to restore.")
+
+        requested_turn_id = (payload.turn_id or "").strip() if payload else ""
+
+        if requested_turn_id:
+            target = next((v for v in versions_list if v["turn_id"] == requested_turn_id), None)
+            if not target:
+                raise HTTPException(status_code=404, detail="Requested version snapshot was not found.")
+            if target["turn_id"] == current_active["turn_id"]:
+                raise HTTPException(status_code=400, detail="That version is already active.")
+        else:
+            # Default: Undo latest edit -> immediately preceding version before current_active
+            cur_idx = next((i for i, v in enumerate(versions_list) if v["turn_id"] == current_active["turn_id"]), len(versions_list) - 1)
+            if cur_idx <= 0:
+                raise HTTPException(status_code=400, detail="Already at the earliest version (v1).")
+            target = versions_list[cur_idx - 1]
+
+        target_meta = target["meta"]
+        target_code = target_meta.get("react_code")
+        target_files = target_meta.get("generated_files") or ({"src/App.tsx": target_code} if target_code else {})
+        target_deps = target_meta.get("generated_dependencies") or {}
+        target_bp = target_meta.get("blueprint")
+        target_routes = target_meta.get("routes") or (target_bp.get("routes") if isinstance(target_bp, dict) else []) or []
+        target_screenshot = target_meta.get("screenshot_url")
+
+        new_turn_id = f"turn-restore-{uuid.uuid4().hex[:8]}"
+        restored_from_v = target["version"]
+        previous_v = current_active["version"]
+
+        restore_meta = {
+            "type": "restore",
+            "status": "completed",
+            "turn_id": new_turn_id,
+            "restored_from_version": restored_from_v,
+            "restored_from_turn_id": target["turn_id"],
+            "previous_version": previous_v,
+            "previous_turn_id": current_active["turn_id"],
+            "steps": [],
+            "suggestions": [],
+            "screenshot_url": target_screenshot,
+            "blueprint": target_bp,
+            "routes": target_routes,
+            "react_code": target_code,
+            "generated_files": target_files,
+            "generated_dependencies": target_deps,
+        }
+
+        supabase.table("messages").insert({
+            "project_id": project_id,
+            "role": "assistant",
+            "content": f"Restored v{restored_from_v}.",
+            "metadata": restore_meta,
+        }).execute()
+
+        # Keep in-memory RunManager synchronized so the very next follow-up builds on top of the restored snapshot
+        await run_manager.sync_restored_state(
+            project_id,
+            generated_files=target_files,
+            react_code=target_code,
+            generated_dependencies=target_deps,
+            blueprint=target_bp,
+            routes=target_routes,
+            screenshot_url=target_screenshot,
+        )
+
+        # Keep Supabase Storage & Critic baseline screenshot aligned without delaying response
+        background_tasks.add_task(
+            _sync_restored_storage_bg,
+            project_id,
+            target_files,
+            target_code,
+            target_screenshot,
+        )
+
+        return {
+            "project_id": project_id,
+            "turn_id": new_turn_id,
+            "version": restored_from_v,
+            "restored_from_version": restored_from_v,
+            "restored_from_turn_id": target["turn_id"],
+            "previous_version": previous_v,
+            "previous_turn_id": current_active["turn_id"],
+            "generated_files": target_files,
+            "react_code": target_code,
+            "generated_dependencies": target_deps,
+            "routes": target_routes,
+            "screenshot_url": target_screenshot,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[Restore] Failed to restore version for {project_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to restore version: {str(e)}")
+
+
+@router.post("/{project_id}/prepare-edit")
+async def prepare_edit_turn(
+    project_id: str,
+    background_tasks: BackgroundTasks,
+    payload: PrepareEditRequest = Body(...),
+):
+    """
+    Revert active project state to the exact snapshot immediately BEFORE `payload.turn_id`
+    so the user can edit & resend that prompt cleanly while preserving all prior/later
+    versions in chat history (reapplicable anytime).
+    """
+    if run_manager.is_running(project_id):
+        raise HTTPException(status_code=409, detail="Cannot edit and revert while a generation is running.")
+
+    target_turn_id = (payload.turn_id or "").strip()
+    if not target_turn_id:
+        raise HTTPException(status_code=400, detail="turn_id is required.")
+
+    try:
+        msg_res = (
+            supabase.table("messages")
+            .select("*")
+            .eq("project_id", project_id)
+            .order("created_at", desc=False)
+            .execute()
+        )
+        messages_data = msg_res.data or []
+
+        versions_list: list[dict] = []
+        current_active: dict | None = None
+        state_before_pending_user: dict | None = None
+        pending_user_turn_id: str | None = None
+        found_target = False
+        state_before_target: dict | None = None
+        v_num = 1
+
+        for m in messages_data:
+            role = m.get("role")
+            meta = m.get("metadata") or {}
+            msg_turn_id = meta.get("turn_id") or str(m["id"])
+
+            if role == "user":
+                if meta.get("type") == "clarification_response":
+                    continue
+                pending_user_turn_id = msg_turn_id
+                state_before_pending_user = current_active
+                if not found_target and (msg_turn_id == target_turn_id or str(m["id"]) == target_turn_id):
+                    found_target = True
+                    state_before_target = current_active
+            elif role == "assistant":
+                if meta.get("type") == "reset_baseline":
+                    current_active = None
+                    pending_user_turn_id = None
+                    continue
+
+                is_restore = meta.get("type") == "restore"
+                effective_turn_id = (
+                    msg_turn_id
+                    if (is_restore or meta.get("turn_id") or not pending_user_turn_id)
+                    else pending_user_turn_id
+                )
+
+                if not found_target and (effective_turn_id == target_turn_id or msg_turn_id == target_turn_id):
+                    found_target = True
+                    state_before_target = state_before_pending_user
+
+                pending_user_turn_id = None
+
+                if is_restore:
+                    restored_tid = meta.get("restored_from_turn_id")
+                    restored_ver = meta.get("restored_from_version")
+                    matched = next(
+                        (v for v in versions_list if (restored_tid and v["turn_id"] == restored_tid) or (restored_ver and v["version"] == restored_ver)),
+                        None,
+                    )
+                    if matched:
+                        current_active = matched
+                    continue
+
+                if meta.get("generated_files") or meta.get("react_code"):
+                    entry = {
+                        "version": v_num,
+                        "turn_id": effective_turn_id,
+                        "meta": meta,
+                    }
+                    versions_list.append(entry)
+                    current_active = entry
+                    v_num += 1
+
+        if not found_target:
+            raise HTTPException(status_code=404, detail="Target message turn was not found.")
+
+        # Case 1: Editing the initial prompt (no prior version existed before it) -> fresh baseline
+        if state_before_target is None:
+            reset_turn_id = f"turn-reset-{uuid.uuid4().hex[:8]}"
+            supabase.table("messages").insert({
+                "project_id": project_id,
+                "role": "assistant",
+                "content": "Reverted to initial blank state for edited prompt.",
+                "metadata": {
+                    "type": "reset_baseline",
+                    "status": "completed",
+                    "turn_id": reset_turn_id,
+                    "edited_turn_id": target_turn_id,
+                },
+            }).execute()
+            await run_manager.sync_restored_state(
+                project_id,
+                generated_files=None,
+                react_code=None,
+                generated_dependencies={},
+                blueprint=None,
+                routes=[],
+                screenshot_url=None,
+            )
+            return {
+                "project_id": project_id,
+                "mode": "reset_fresh",
+                "restored_from_version": None,
+                "restored_from_turn_id": None,
+                "generated_files": None,
+                "react_code": None,
+                "generated_dependencies": {},
+                "routes": [],
+                "screenshot_url": None,
+            }
+
+        # Case 2: Editing a follow-up prompt -> revert active state to the snapshot right before this turn
+        target_meta = state_before_target["meta"]
+        target_code = target_meta.get("react_code")
+        target_files = target_meta.get("generated_files") or ({"src/App.tsx": target_code} if target_code else {})
+        target_deps = target_meta.get("generated_dependencies") or {}
+        target_bp = target_meta.get("blueprint")
+        target_routes = target_meta.get("routes") or (target_bp.get("routes") if isinstance(target_bp, dict) else []) or []
+        target_screenshot = target_meta.get("screenshot_url")
+
+        restored_from_v = state_before_target["version"]
+        previous_v = current_active["version"] if current_active else restored_from_v
+        previous_tid = current_active["turn_id"] if current_active else state_before_target["turn_id"]
+
+        if not current_active or current_active["turn_id"] != state_before_target["turn_id"]:
+            new_turn_id = f"turn-restore-{uuid.uuid4().hex[:8]}"
+            restore_meta = {
+                "type": "restore",
+                "status": "completed",
+                "turn_id": new_turn_id,
+                "restored_from_version": restored_from_v,
+                "restored_from_turn_id": state_before_target["turn_id"],
+                "previous_version": previous_v,
+                "previous_turn_id": previous_tid,
+                "steps": [],
+                "suggestions": [],
+                "screenshot_url": target_screenshot,
+                "blueprint": target_bp,
+                "routes": target_routes,
+                "react_code": target_code,
+                "generated_files": target_files,
+                "generated_dependencies": target_deps,
+            }
+            supabase.table("messages").insert({
+                "project_id": project_id,
+                "role": "assistant",
+                "content": f"Restored v{restored_from_v}.",
+                "metadata": restore_meta,
+            }).execute()
+
+        await run_manager.sync_restored_state(
+            project_id,
+            generated_files=target_files,
+            react_code=target_code,
+            generated_dependencies=target_deps,
+            blueprint=target_bp,
+            routes=target_routes,
+            screenshot_url=target_screenshot,
+        )
+        background_tasks.add_task(
+            _sync_restored_storage_bg,
+            project_id,
+            target_files,
+            target_code,
+            target_screenshot,
+        )
+
+        return {
+            "project_id": project_id,
+            "mode": "restored_before",
+            "restored_from_version": restored_from_v,
+            "restored_from_turn_id": state_before_target["turn_id"],
+            "generated_files": target_files,
+            "react_code": target_code,
+            "generated_dependencies": target_deps,
+            "routes": target_routes,
+            "screenshot_url": target_screenshot,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[PrepareEdit] Failed to prepare edit for {project_id}/{target_turn_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to revert for edit: {str(e)}")

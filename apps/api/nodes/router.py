@@ -19,7 +19,13 @@ from models import fast_model, reasoning_model
 from prompts import CHANGE_ANALYZER_PROMPT, SCOPE_CLASSIFIER_PROMPT, SCREENSHOT_INTENT_PROMPT
 from services.content_inventory import extract_content_inventory
 from services.version_history import get_version, summarize_version_history
-from utils.theme_utils import uses_design_tokens, wants_theme_toggle
+from utils.theme_utils import (
+    find_theme_residue_files,
+    infer_target_theme_mode,
+    is_palette_color_overhaul,
+    uses_design_tokens,
+    wants_theme_toggle,
+)
 from schemas import (
     ChangeAnalysis,
     ChangeImpact,
@@ -300,24 +306,65 @@ def router_node(state: ForgeState) -> Command:
                 analysis.contract.allowed_to_modify = all_ui_files
                 analysis.contract.preserve = [f for f in existing_files.keys() if f not in all_ui_files]
         elif is_theme_req:
-            if uses_design_tokens(existing_files) and not wants_theme_toggle(req):
-                theme_targets = ["src/index.css"]
+            req_lower = req.lower()
+            has_structural_or_feature_ask = bool(
+                analysis.request.architectural_change
+                or analysis.request.behavioral_change
+                or scope_decision.scope == "evolve"
+                or analysis.request.intent_domain not in ("theme_styling",)
+                or any(
+                    kw in req_lower
+                    for kw in (
+                        "add ", "section", "page", "tab", "gamif", "animat", "motion",
+                        "overhaul", "plain", "appealing", "apealing",
+                        "interactive", "layout", "cohort", "catalog", "all course",
+                    )
+                )
+            )
+            if not has_structural_or_feature_ask:
+                target_mode = infer_target_theme_mode(req)
+                palette_overhaul = is_palette_color_overhaul(req)
+                residue_files = list(
+                    find_theme_residue_files(
+                        existing_files,
+                        target_mode=target_mode,
+                        is_palette_overhaul=palette_overhaul,
+                    ).keys()
+                )
+                theme_targets = ["src/index.css"] + residue_files
+                if wants_theme_toggle(req):
+                    for shell_cand in (
+                        "src/components/Layout.tsx",
+                        "src/components/Header.tsx",
+                        "src/components/TopBar.tsx",
+                        "src/components/Navbar.tsx",
+                        "src/App.tsx",
+                    ):
+                        if shell_cand in existing_files and shell_cand not in theme_targets:
+                            theme_targets.append(shell_cand)
+                            break
+                theme_targets = list(dict.fromkeys(theme_targets))
                 scope_decision.scope = "patch"
                 scope_decision.affected_files = theme_targets
                 if analysis.contract:
                     analysis.contract.allowed_to_modify = theme_targets
-                    analysis.contract.preserve = [f for f in existing_files.keys() if f != "src/index.css"]
+                    analysis.contract.preserve = [f for f in existing_files.keys() if f not in theme_targets]
             else:
-                theme_targets = list(scope_decision.affected_files or ["src/App.tsx"])
-                if "src/index.css" not in theme_targets:
-                    theme_targets.append("src/index.css")
-                for cand in ["src/App.tsx", "src/components/Navbar.tsx", "src/components/Header.tsx", "src/components/Sidebar.tsx"]:
-                    if cand in existing_files and cand not in theme_targets:
-                        theme_targets.append(cand)
+                # Broad visual overhaul or mixed feature + styling update: unlock all UI files + index.css
+                all_ui_files = [
+                    f for f in existing_files.keys()
+                    if f.endswith((".tsx", ".jsx", ".ts"))
+                ] or ["src/App.tsx"]
+                theme_targets = list(dict.fromkeys(list(scope_decision.affected_files or []) + all_ui_files + ["src/index.css"]))
+                if analysis.request.architectural_change or analysis.request.behavioral_change or any(
+                    kw in req_lower for kw in ("add ", "section", "page", "gamif", "cohort", "all course", "catalog")
+                ):
+                    scope_decision.scope = "evolve"
                 scope_decision.affected_files = theme_targets
                 if analysis.contract:
-                    analysis.contract.allowed_to_modify = list(set(analysis.contract.allowed_to_modify + theme_targets))
-                    analysis.contract.preserve = [f for f in analysis.contract.preserve if f != "src/index.css"]
+                    analysis.contract.allowed_to_modify = theme_targets
+                    analysis.contract.preserve = [f for f in existing_files.keys() if f not in theme_targets]
+                    analysis.contract.lock_routes = False
 
         # Restoring lost content into the current design: every UI file (current + restore source) is eligible
         if restore_version and restore_mode == "content_into_current_design":
@@ -398,23 +445,14 @@ def router_node(state: ForgeState) -> Command:
             return Command(goto="evolve", update=update_payload)
         # If 'scaffold', falls through to full greenfield planner
 
-    # ── 3. Greenfield Direct Build Mode (bypasses swarm when mode == 'build') ──
+    # ── 3. Greenfield Direct Build Mode (reads raw user prompt directly — zero telephone game) ──
     if state.get("mode") == "build":
         print(f"[router_node] Greenfield direct build mode for '{req[:60]}'. Routing to generate_logo.")
-        blueprint_data = ProjectBlueprint(
-            product_summary=req,
-            target_users=[],
-            pages=["Main View"],
-            core_features=[req],
-            design_direction=["Modern, responsive design with custom theme matching the product domain"],
-            technical_notes=[],
-            unresolved_questions=[],
-        ).model_dump()
         return Command(
             goto="generate_logo",
             update={
                 "scope": "scaffold",
-                "blueprint": blueprint_data,
+                "blueprint": {},
                 "should_create_logo": True,
                 "image_intent": greenfield_image_intent,
                 "image_intent_reasoning": greenfield_image_reasoning,
@@ -422,14 +460,31 @@ def router_node(state: ForgeState) -> Command:
             },
         )
 
-    # ── 4. Greenfield Planning (Fresh project or total rebuild) ───
-    print(f"[router_node] New project or scaffold rebuild detected. Routing to planner.")
+    # ── 4. Greenfield Planning: Only invoke multi-worker RAG swarm when non-image docs (PDF/TXT PRDs) exist.
+    # Otherwise route directly to `synthesize` (1 coherent brief on the primary model — no lossy telephone game).
+    attached_files = state.get("attached_files") or []
+    image_exts = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp")
+    has_doc_files = any(not str(f).lower().endswith(image_exts) for f in attached_files)
+    if has_doc_files:
+        print("[router_node] Project documents attached. Routing to planner for document research.")
+        return Command(
+            goto="planner",
+            update={
+                "scope": "scaffold",
+                "image_intent": greenfield_image_intent,
+                "image_intent_reasoning": greenfield_image_reasoning,
+                "status": "planning",
+            },
+        )
+
+    print("[router_node] Routing directly to synthesize (single-hop coherent blueprint).")
     return Command(
-        goto="planner",
+        goto="synthesize",
         update={
             "scope": "scaffold",
+            "should_create_logo": True,
             "image_intent": greenfield_image_intent,
             "image_intent_reasoning": greenfield_image_reasoning,
-            "status": "planning",
+            "status": "synthesizing",
         },
     )
