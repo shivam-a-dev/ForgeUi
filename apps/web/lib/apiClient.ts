@@ -38,15 +38,15 @@ export async function apiClient<T>(
 
     // Global Error & Redirect Handling
     if (!response.ok) {
-      if (response.status === 401 || response.status === 403) {
-        // Token expired or invalid. Wipe it and redirect to login.
+      if (response.status === 401) {
+        // Token expired or invalid. Redirect to login.
         if (typeof window !== "undefined") {
           localStorage.removeItem("auth_token");
-          window.location.href = "/login"; 
+          window.location.href = "/login";
         }
         throw new Error("Session expired. Please log in again.");
       }
-      
+
       // Attempt to parse backend error detail (FastAPI usually returns { "detail": "..." })
       const errorData = await response.json().catch(() => ({}));
       throw new Error(errorData.detail || `API Error: ${response.status} ${response.statusText}`);

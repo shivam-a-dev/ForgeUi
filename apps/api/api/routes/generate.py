@@ -6,8 +6,9 @@ from config import get_settings
 from models import fast_model, transcribe_audio_whisper
 import uuid
 import json
-from fastapi import APIRouter, Request, UploadFile, File, HTTPException
+from fastapi import APIRouter, Depends, Request, UploadFile, File, HTTPException
 from sse_starlette.sse import EventSourceResponse
+from api.auth import AuthenticatedUser, assert_project_access, get_current_user
 from api.schemas import GenerateRequest
 from schemas import ProjectContext
 from graph import get_graph
@@ -25,12 +26,17 @@ supabase = create_client(settings.supabase_url, settings.supabase_secret_key.get
 
 @router.post("/generate")
 @limiter.limit("10/minute")
-async def generate_ui(request: Request, payload: GenerateRequest):
+async def generate_ui(
+    request: Request,
+    payload: GenerateRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """
     Initiates or attaches to a background generation run.
     Execution continues in the background independently of the HTTP connection.
     """
-    print(f"[generate_ui] project={payload.project_id} mode={payload.mode} request={payload.user_request[:60]}")
+    await assert_project_access(payload.project_id, current_user)
+    print(f"[generate_ui] user={current_user.email} project={payload.project_id} mode={payload.mode} request={payload.user_request[:60]}")
     user_prompt = payload.user_request
     image_extensions = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp')
     doc_files = [f for f in (payload.attached_files or []) if not f.lower().endswith(image_extensions)]
@@ -52,19 +58,28 @@ async def generate_ui(request: Request, payload: GenerateRequest):
 
 
 @router.get("/projects/{project_id}/stream")
-async def stream_project_generation(request: Request, project_id: str):
+async def stream_project_generation(
+    request: Request,
+    project_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """
     Reconnects to an active or recently completed generation stream.
     Replays all buffered events so reloaded or returning clients catch up immediately.
     """
+    await assert_project_access(project_id, current_user)
     return EventSourceResponse(run_manager.subscribe(project_id))
 
 
 @router.get("/projects/{project_id}/status")
-async def get_project_generation_status(project_id: str):
+async def get_project_generation_status(
+    project_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """
     Checks if a project has an active generation running in the background.
     """
+    await assert_project_access(project_id, current_user)
     state = run_manager.get_run_state(project_id)
     if state:
         return state
@@ -81,26 +96,38 @@ class StopRequest(BaseModel):
 
 
 @router.post("/projects/{project_id}/stop")
-async def stop_project_generation(project_id: str):
+async def stop_project_generation(
+    project_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """
     Stops an ongoing background generation for the specified project.
     """
+    await assert_project_access(project_id, current_user)
     stopped = await run_manager.stop_run(project_id)
     return {"project_id": project_id, "stopped": stopped}
 
 
 @router.post("/stop")
-async def stop_generation(payload: StopRequest):
+async def stop_generation(
+    payload: StopRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """
     Alternative endpoint to stop an ongoing generation using a JSON body.
     """
+    await assert_project_access(payload.project_id, current_user)
     stopped = await run_manager.stop_run(payload.project_id)
     return {"project_id": payload.project_id, "stopped": stopped}
 
 
 @router.post("/transcribe")
 @limiter.limit("30/minute")
-async def transcribe_audio(request: Request, file: UploadFile = File(...)):
+async def transcribe_audio(
+    request: Request,
+    file: UploadFile = File(...),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """
     Transcribes uploaded audio speech to text using OpenAI Whisper.
     Automatically falls back to Groq Whisper if OpenAI is unavailable.
@@ -138,10 +165,16 @@ class ResumeRequest(BaseModel):
 @router.post("/api/v1/resume")
 @router.post("/projects/{project_id}/resume")
 @limiter.limit("20/minute")
-async def resume_generation(request: Request, body: ResumeRequest, project_id: str | None = None):
+async def resume_generation(
+    request: Request,
+    body: ResumeRequest,
+    project_id: str | None = None,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     target_project_id = project_id or body.project_id
+    await assert_project_access(target_project_id, current_user)
     answer_text = body.answer or body.prompt or ""
-    print(f"[resume_generation] Resuming project={target_project_id} action={body.action} answer={answer_text[:60]}")
+    print(f"[resume_generation] Resuming user={current_user.email} project={target_project_id} action={body.action} answer={answer_text[:60]}")
 
     await run_manager.resume_run(
         project_id=target_project_id,

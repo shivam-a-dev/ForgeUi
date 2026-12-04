@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr
     supabase_db_url: str
     frontend_url: str = "http://localhost:3000"
+    admin_emails: str = "shivamarise68@gmail.com"
     max_repair_attempts: int = 5
     sandbox_provider: str = "sandpack"
     nv_api_key: SecretStr
@@ -36,6 +37,14 @@ class Settings(BaseSettings):
     @property
     def supabase_service_role_key(self) -> SecretStr:
         return self.supabase_secret_key
+
+    @property
+    def admin_email_set(self) -> set[str]:
+        return {
+            e.strip().lower()
+            for e in (self.admin_emails or "").split(",")
+            if e.strip()
+        }
 
     model_config = SettingsConfigDict(
         env_file=".env",

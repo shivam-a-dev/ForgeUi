@@ -6,6 +6,9 @@ export async function GET(request: Request) {
   const requestUrl = new URL(request.url)
   const code = requestUrl.searchParams.get('code')
   const errorParam = requestUrl.searchParams.get('error_description') || requestUrl.searchParams.get('error')
+  const rawNext = requestUrl.searchParams.get('next') || '/studio'
+  // Allow only safe internal relative redirect paths (e.g. /studio, /project/..., /invite/<token>)
+  const safeNext = rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/studio'
 
   if (errorParam) {
     return NextResponse.redirect(`${requestUrl.origin}/login?error=${encodeURIComponent(errorParam)}`)
@@ -20,5 +23,5 @@ export async function GET(request: Request) {
     }
   }
 
-  return NextResponse.redirect(`${requestUrl.origin}/`)
+  return NextResponse.redirect(`${requestUrl.origin}${safeNext}`)
 }

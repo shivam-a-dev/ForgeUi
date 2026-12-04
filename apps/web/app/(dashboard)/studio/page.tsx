@@ -1,4 +1,4 @@
-// app/(dashboard)/page.tsx
+// app/(dashboard)/studio/page.tsx
 'use client';
 
 import { useRouter } from 'next/navigation';
@@ -11,7 +11,7 @@ import { CommonResizable } from '@/components/ui/common-resizable';
 import { ForgeLoader } from '@/components/ui/forge-loader';
 import { ForgeLogo } from '@/components/ui/forge-logo';
 
-export default function DashboardHome() {
+export default function StudioHome() {
   const { data: projects = [], isLoading: loading } = useProjects();
   const createProjectMutation = useCreateProjectMutation();
   const router = useRouter();

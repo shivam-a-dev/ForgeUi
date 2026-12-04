@@ -16,7 +16,6 @@ import {
   SquarePen,
   Diamond,
   PanelLeftClose,
-  Zap,
   Pencil,
   Trash2,
 } from 'lucide-react';
@@ -29,8 +28,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { ActionMenu } from '@/components/ui/action-menu';
 import { CommonDialog } from '@/components/ui/common-dialog';
 import { Input } from '@/components/ui/input';
-import { Card } from '@/components/ui/card';
-import { Progress } from '@/components/ui/progress';
+import { SidebarUserMenu } from '@/components/projects/SidebarUserMenu';
 import { cn } from 'cn';
 
 interface ProjectSidebarProps {
@@ -146,7 +144,7 @@ export default function ProjectSidebar({
           if (onSelectProject) {
             onSelectProject('', 'New Project');
           } else {
-            router.push('/');
+            router.push('/studio');
           }
         }
       },
@@ -266,37 +264,8 @@ export default function ProjectSidebar({
         </div>
       </ScrollArea>
 
-      {/* Bottom Pro Workspace Status Card */}
-      <div className="p-3 border-t border-white/[0.07] bg-[#07090F]/90">
-        <Card className="p-3 rounded-2xl bg-gradient-to-b from-[#0F1420] to-[#090C13] border border-white/[0.07] shadow-[0_4px_14px_rgba(0,0,0,0.4),inset_0_1px_0_rgba(255,255,255,0.09)] ring-0 gap-2.5 py-3">
-          <div className="flex items-center justify-between text-xs">
-            <span className="flex items-center gap-1.5 font-medium text-neutral-200">
-              <Zap size={13} className="text-amber-400 fill-amber-400" />
-              Pro Workspace
-            </span>
-            <span className="font-mono text-[11px] text-cyan-400 font-semibold">84%</span>
-          </div>
-
-          {/* Progress bar */}
-          <Progress
-            value={84}
-            className="h-1.5 bg-[#05070B] border border-white/5 shadow-[inset_0_1.5px_3px_rgba(0,0,0,0.8)]"
-            indicatorClassName="bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 rounded-full shadow-[0_0_8px_rgba(6,182,212,0.5)]"
-          />
-
-          <div className="flex items-center justify-between text-[11px] text-neutral-500 font-mono">
-            <span>2,410 / 3,000 Credits</span>
-            <Button
-              type="button"
-              variant="link"
-              size="xs"
-              className="p-0 h-auto text-[11px] text-cyan-400 hover:text-cyan-300 font-mono"
-            >
-              Upgrade
-            </Button>
-          </div>
-        </Card>
-      </div>
+      {/* Bottom-left Account Avatar & Sign-Out Menu */}
+      <SidebarUserMenu />
 
       {/* Rename Chat Dialog */}
       <CommonDialog

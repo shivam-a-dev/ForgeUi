@@ -291,3 +291,91 @@ nextjs-portal,
   -webkit-text-fill-color: transparent;
   animation: shimmerTextFlow 2.8s linear infinite;
 }
+
+/* =========================================================================
+   Login Studio — GPU-Accelerated Ambient Motion & Entrance Keyframes
+   ========================================================================= */
+@keyframes forgeOrbDriftA {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  33% { transform: translate3d(42px, -28px, 0) scale(1.08); }
+  66% { transform: translate3d(-26px, 34px, 0) scale(0.95); }
+}
+
+@keyframes forgeOrbDriftB {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  35% { transform: translate3d(-46px, 26px, 0) scale(1.1); }
+  70% { transform: translate3d(32px, -30px, 0) scale(0.94); }
+}
+
+@keyframes forgeOrbDriftC {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.45; }
+  50% { transform: translate3d(24px, -38px, 0) scale(1.14); opacity: 0.72; }
+}
+
+@keyframes forgeBeamHorizontal {
+  0% { transform: translateX(-18%); opacity: 0; }
+  12% { opacity: 0.85; }
+  88% { opacity: 0.85; }
+  100% { transform: translateX(118%); opacity: 0; }
+}
+
+@keyframes forgeBeamVertical {
+  0% { transform: translateY(-18%); opacity: 0; }
+  15% { opacity: 0.75; }
+  85% { opacity: 0.75; }
+  100% { transform: translateY(118%); opacity: 0; }
+}
+
+@keyframes forgeFloatCard {
+  0%, 100% { transform: translateY(0px) rotate(-0.85deg); }
+  50% { transform: translateY(-7px) rotate(-0.35deg); }
+}
+
+@keyframes forgeFadeUp {
+  0% { opacity: 0; transform: translateY(14px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes forgeGradientShift {
+  0%, 100% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+}
+
+@keyframes forgeSheen {
+  0% { transform: translateX(-140%) skewX(-20deg); }
+  100% { transform: translateX(260%) skewX(-20deg); }
+}
+
+@keyframes forgeDrawLine {
+  0% { stroke-dashoffset: 320; }
+  100% { stroke-dashoffset: 0; }
+}
+
+@keyframes forgeCursorFloat {
+  0%, 100% { transform: translate3d(0px, 0px, 0); }
+  35% { transform: translate3d(26px, -14px, 0); }
+  70% { transform: translate3d(-12px, -22px, 0); }
+}
+
+.animate-forge-orb-a { animation: forgeOrbDriftA 18s ease-in-out infinite; }
+.animate-forge-orb-b { animation: forgeOrbDriftB 22s ease-in-out infinite; }
+.animate-forge-orb-c { animation: forgeOrbDriftC 15s ease-in-out infinite; }
+.animate-forge-float { animation: forgeFloatCard 7s ease-in-out infinite; }
+.animate-forge-fade-up { animation: forgeFadeUp 0.65s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.animate-forge-gradient {
+  background-size: 200% 200%;
+  animation: forgeGradientShift 6s ease infinite;
+}
+.animate-forge-cursor { animation: forgeCursorFloat 9s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-forge-orb-a,
+  .animate-forge-orb-b,
+  .animate-forge-orb-c,
+  .animate-forge-float,
+  .animate-forge-fade-up,
+  .animate-forge-gradient,
+  .animate-forge-cursor {
+    animation: none !important;
+  }
+}

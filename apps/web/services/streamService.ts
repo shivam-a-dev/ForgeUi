@@ -89,8 +89,16 @@ class StreamService {
         }),
       });
 
-      if (response.status === 401 || response.status === 403) {
+      if (response.status === 401) {
         window.location.href = "/login";
+        return;
+      }
+
+      if (response.status === 403) {
+        useGenerationStore.getState().failRun(
+          projectId,
+          "You do not have permission to access this project."
+        );
         return;
       }
 
@@ -251,8 +259,16 @@ class StreamService {
         }),
       });
 
-      if (response.status === 401 || response.status === 403) {
+      if (response.status === 401) {
         window.location.href = '/login';
+        return;
+      }
+
+      if (response.status === 403) {
+        useGenerationStore.getState().failRun(
+          projectId,
+          'You do not have permission to access this project.'
+        );
         return;
       }
 

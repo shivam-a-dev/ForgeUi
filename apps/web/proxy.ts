@@ -24,9 +24,10 @@ export async function proxy(request: NextRequest) {
 
   const { data: { user } } = await supabase.auth.getUser()
 
-  // Protect all routes except login, auth callback, and preview rendering endpoints
+  // Protect studio/project routes; keep public product page (/), login, auth callback, and preview endpoints open
   const pathname = request.nextUrl.pathname
   const isPublicRoute =
+    pathname === '/' ||
     pathname.startsWith('/login') ||
     pathname.startsWith('/auth') ||
     pathname.startsWith('/api/preview') ||
@@ -37,7 +38,12 @@ export async function proxy(request: NextRequest) {
     if (request.headers.get('next-router-prefetch') || request.headers.get('purpose') === 'prefetch') {
       return new NextResponse(null, { status: 204 })
     }
-    return NextResponse.redirect(new URL('/login', request.url))
+    const loginUrl = new URL('/login', request.url)
+    const nextTarget = `${pathname}${request.nextUrl.search}`
+    if (nextTarget && nextTarget.startsWith('/')) {
+      loginUrl.searchParams.set('next', nextTarget)
+    }
+    return NextResponse.redirect(loginUrl)
   }
 
   return response

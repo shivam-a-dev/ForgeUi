@@ -22,8 +22,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata = {
-  title: 'ForgeUI',
-  description: 'Autonomous Full-Stack React Prototype Generator',
+  title: 'ForgeUI — Autonomous AI UI Studio (Beta)',
+  description:
+    'Multi-agent LangGraph UI engineering with live Vite + Tailwind previews, Playwright visual QA, and instant theme & version control.',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

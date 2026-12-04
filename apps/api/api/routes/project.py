@@ -7,7 +7,8 @@ import json, os, tempfile, uuid
 from api.schemas import ProjectUpdateRequest
 from fastapi import Body
 from api.schemas import ProjectMetadata
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
+from api.auth import AuthenticatedUser, assert_project_access, get_current_user
 from api.schemas import (
     ProjectResponse,
     ProjectCreateResponse,
@@ -32,13 +33,24 @@ splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
 
 @limiter.limit("10/minute")
 @router.post("", response_model=ProjectCreateResponse)
-async def create_project(request: Request):
-    """Initializes a new project in the database or reuses an existing empty project like ChatGPT."""
+async def create_project(
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Initializes a new project owned by the current user, or reuses their existing empty project."""
     try:
         from graph import get_graph
 
-        # 1. Restrict duplicate empty chats: check if an empty project already exists
-        existing_empty = supabase.table("projects").select("*").eq("title", "New Project").order("created_at", desc=True).limit(5).execute()
+        # 1. Restrict duplicate empty chats: check if an empty project already exists FOR THIS USER
+        existing_empty = (
+            supabase.table("projects")
+            .select("*")
+            .eq("owner_id", current_user.id)
+            .eq("title", "New Project")
+            .order("created_at", desc=True)
+            .limit(5)
+            .execute()
+        )
         if existing_empty.data:
             for ep in existing_empty.data:
                 existing_id = ep["id"]
@@ -58,8 +70,12 @@ async def create_project(request: Request):
                     print(f"[Warning] Failed to verify if project {existing_id} is empty: {check_err}")
                     continue
 
-        # 2. Insert into Postgres
-        response = supabase.table("projects").insert({"title": "New Project"}).execute()
+        # 2. Insert into Postgres stamped with owner_id
+        response = (
+            supabase.table("projects")
+            .insert({"title": "New Project", "owner_id": current_user.id})
+            .execute()
+        )
         if not response.data:
             raise HTTPException(status_code=500, detail="Failed to create project record in database.")
         project_id = response.data[0]["id"]
@@ -78,10 +94,21 @@ async def create_project(request: Request):
         raise HTTPException(status_code=500, detail=f"Failed to create project: {str(e)}")
 
 @router.patch("/{project_id}", response_model=ProjectMetadata)
-async def update_project_title(project_id: str, request: ProjectUpdateRequest = Body(...)):
+async def update_project_title(
+    project_id: str,
+    request: ProjectUpdateRequest = Body(...),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Allows the frontend to manually rename the project."""
+    await assert_project_access(project_id, current_user)
     try:
-        response = supabase.table("projects").update({"title": request.title, "updated_at": "NOW()"}).eq("id", project_id).execute()
+        response = (
+            supabase.table("projects")
+            .update({"title": request.title, "updated_at": "NOW()"})
+            .eq("id", project_id)
+            .eq("owner_id", current_user.id)
+            .execute()
+        )
         if not response.data:
             raise HTTPException(status_code=404, detail="Project not found")
         return response.data[0]
@@ -92,7 +119,12 @@ async def update_project_title(project_id: str, request: ProjectUpdateRequest = 
 
 
 @router.post("/{project_id}/upload-url")
-async def get_upload_url(project_id: str, filename: str):
+async def get_upload_url(
+    project_id: str,
+    filename: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    await assert_project_access(project_id, current_user)
     try:
         file_path = f"projects/{project_id}/{filename}"
         
@@ -114,8 +146,13 @@ async def get_upload_url(project_id: str, filename: str):
     except HTTPException:
         raise
 @router.get("/{project_id}/files/{filename}/url")
-async def get_file_url(project_id: str, filename: str):
+async def get_file_url(
+    project_id: str,
+    filename: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Returns a signed URL to view or download a project file (such as pasted images)."""
+    await assert_project_access(project_id, current_user)
     try:
         file_path = f"projects/{project_id}/{filename}"
         res = supabase.storage.from_(settings.supabase_bucket).create_signed_url(file_path, expires_in=86400)
@@ -185,11 +222,17 @@ def process_document_worker(project_id: str, file_path: str, filename: str):
 
 
 @router.post("/{project_id}/ingest")
-async def trigger_ingestion(project_id: str, filename: str, background_tasks: BackgroundTasks):
+async def trigger_ingestion(
+    project_id: str,
+    filename: str,
+    background_tasks: BackgroundTasks,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """
     Frontend calls this AFTER the file has been uploaded to Supabase via the Signed URL.
     This kicks off the background processing job.
     """
+    await assert_project_access(project_id, current_user)
     try:
         file_path = f"projects/{project_id}/{filename}"
         background_tasks.add_task(process_document_worker, project_id, file_path, filename)
@@ -211,13 +254,22 @@ def _persist_healed_titles(healed_map: dict[str, str]) -> None:
 
 
 @router.get("", response_model=list[ProjectMetadata])
-async def get_projects(background_tasks: BackgroundTasks):
-    """Fetches all projects for the sidebar, deduplicating ONLY genuinely empty 'New Project' rows and auto-healing untitled active projects."""
+async def get_projects(
+    background_tasks: BackgroundTasks,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Fetches projects owned by the current user, deduplicating ONLY genuinely empty 'New Project' rows and auto-healing untitled active projects."""
     try:
         import asyncio
 
         def _fetch():
-            response = supabase.table("projects").select("*").order("created_at", desc=True).execute()
+            response = (
+                supabase.table("projects")
+                .select("*")
+                .eq("owner_id", current_user.id)
+                .order("created_at", desc=True)
+                .execute()
+            )
             all_projects = response.data or []
 
             new_proj_ids = [p["id"] for p in all_projects if p.get("title") == "New Project" and p.get("id")]
@@ -274,8 +326,12 @@ async def get_projects(background_tasks: BackgroundTasks):
         raise HTTPException(status_code=500, detail=f"Failed to fetch projects: {str(e)}")
 
 @router.get("/{project_id}", response_model=ProjectMetadata)
-async def get_project(project_id: str):
+async def get_project(
+    project_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Fetches metadata for a single project."""
+    await assert_project_access(project_id, current_user)
     try:
         response = supabase.table("projects").select("*").eq("id", project_id).execute()
         if not response.data:
@@ -287,18 +343,26 @@ async def get_project(project_id: str):
         raise HTTPException(status_code=500, detail=f"Failed to fetch project: {str(e)}")
 
 @router.delete("/{project_id}")
-async def delete_project(project_id: str):
+async def delete_project(
+    project_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Deletes a project and its files."""
+    await assert_project_access(project_id, current_user)
     try:
-        supabase.table("projects").delete().eq("id", project_id).execute()
+        supabase.table("projects").delete().eq("id", project_id).eq("owner_id", current_user.id).execute()
         return {"message": "Project deleted successfully."}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to delete project: {str(e)}")
 
 
 @router.get("/{project_id}/history")
-async def get_project_history(project_id: str):
+async def get_project_history(
+    project_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Fetches full chat history, timeline events, and UI artifacts for a project."""
+    await assert_project_access(project_id, current_user)
     try:
         state = None
         try:
@@ -855,8 +919,12 @@ def _classify_file(filename: str) -> str:
     return "document"
 
 @router.get("/{project_id}/files")
-async def get_project_files(project_id: str):
+async def get_project_files(
+    project_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Returns rich metadata and signed URLs for all uploaded files in the project."""
+    await assert_project_access(project_id, current_user)
     try:
         storage_list = supabase.storage.from_(settings.supabase_bucket).list(f"projects/{project_id}")
         uploaded_names = []
@@ -919,8 +987,13 @@ async def get_project_files(project_id: str):
 
 
 @router.delete("/{project_id}/files/{filename}")
-async def delete_project_file(project_id: str, filename: str):
+async def delete_project_file(
+    project_id: str,
+    filename: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Deletes an uploaded file from Supabase storage, collection associations, and document embeddings."""
+    await assert_project_access(project_id, current_user)
     try:
         file_path = f"projects/{project_id}/{filename}"
         # 1. Remove from storage
@@ -939,8 +1012,12 @@ async def delete_project_file(project_id: str, filename: str):
 
 
 @router.get("/{project_id}/collections")
-async def get_project_collections(project_id: str):
+async def get_project_collections(
+    project_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Fetches all collections with file counts and assigned filenames for a project."""
+    await assert_project_access(project_id, current_user)
     try:
         cols_res = supabase.table("collections").select("*").eq("project_id", project_id).order("created_at", desc=False).execute()
         collections = cols_res.data or []
@@ -972,8 +1049,13 @@ async def get_project_collections(project_id: str):
 
 
 @router.post("/{project_id}/collections")
-async def create_project_collection(project_id: str, payload: CollectionCreateRequest):
+async def create_project_collection(
+    project_id: str,
+    payload: CollectionCreateRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Creates a new collection folder within a project."""
+    await assert_project_access(project_id, current_user)
     name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="Collection name cannot be empty.")
@@ -997,8 +1079,13 @@ async def create_project_collection(project_id: str, payload: CollectionCreateRe
 
 
 @router.delete("/{project_id}/collections/{collection_id}")
-async def delete_project_collection(project_id: str, collection_id: str):
+async def delete_project_collection(
+    project_id: str,
+    collection_id: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Deletes a collection."""
+    await assert_project_access(project_id, current_user)
     try:
         supabase.table("collections").delete().eq("id", collection_id).eq("project_id", project_id).execute()
         return {"message": "Collection deleted successfully."}
@@ -1007,8 +1094,14 @@ async def delete_project_collection(project_id: str, collection_id: str):
 
 
 @router.post("/{project_id}/collections/{collection_id}/files")
-async def add_files_to_collection(project_id: str, collection_id: str, payload: CollectionFileAddRequest):
+async def add_files_to_collection(
+    project_id: str,
+    collection_id: str,
+    payload: CollectionFileAddRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Adds files to a collection."""
+    await assert_project_access(project_id, current_user)
     try:
         rows = [
             {
@@ -1026,8 +1119,14 @@ async def add_files_to_collection(project_id: str, collection_id: str, payload: 
 
 
 @router.delete("/{project_id}/collections/{collection_id}/files/{filename}")
-async def remove_file_from_collection(project_id: str, collection_id: str, filename: str):
+async def remove_file_from_collection(
+    project_id: str,
+    collection_id: str,
+    filename: str,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
     """Removes a file from a collection."""
+    await assert_project_access(project_id, current_user)
     try:
         supabase.table("collection_files").delete().eq("collection_id", collection_id).eq("filename", filename).execute()
         return {"message": f"Removed '{filename}' from collection."}
@@ -1078,12 +1177,14 @@ async def restore_project_version(
     project_id: str,
     background_tasks: BackgroundTasks,
     payload: RestoreVersionRequest = Body(default_factory=RestoreVersionRequest),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ):
     """
     Non-destructive Lovable-style version restore / Undo latest edit ($0 LLM cost).
     Copies the target snapshot's full code, dependencies, blueprint, routes, and screenshot
     into a new forward restore checkpoint so history is never lost and redo is always 1 click away.
     """
+    await assert_project_access(project_id, current_user)
     if run_manager.is_running(project_id):
         raise HTTPException(status_code=409, detail="Cannot restore while a generation is currently running.")
 
@@ -1247,12 +1348,14 @@ async def prepare_edit_turn(
     project_id: str,
     background_tasks: BackgroundTasks,
     payload: PrepareEditRequest = Body(...),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ):
     """
     Revert active project state to the exact snapshot immediately BEFORE `payload.turn_id`
     so the user can edit & resend that prompt cleanly while preserving all prior/later
     versions in chat history (reapplicable anytime).
     """
+    await assert_project_access(project_id, current_user)
     if run_manager.is_running(project_id):
         raise HTTPException(status_code=409, detail="Cannot edit and revert while a generation is running.")
 
