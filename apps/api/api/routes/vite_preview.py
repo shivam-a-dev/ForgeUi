@@ -14,6 +14,11 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from services.ast_validator import (
+    heal_disallowed_package_imports,
+    heal_esm_exports_and_imports,
+    heal_missing_relative_imports,
+)
 from services.vite_builder import VITE_BUNDLES_DIR, build_vite_bundle
 
 router = APIRouter()
@@ -35,6 +40,14 @@ def build_preview_bundle(req: ViteBuildRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Missing generated files or reactCode.")
 
     res = build_vite_bundle(files, req.dependencies)
+    if not res["ok"] and res.get("error"):
+        healed, pkg_repairs = heal_disallowed_package_imports(files)
+        healed, imp_repairs = heal_missing_relative_imports(healed)
+        healed, esm_repairs = heal_esm_exports_and_imports(healed)
+        total_repairs = len(pkg_repairs) + len(imp_repairs) + len(esm_repairs)
+        if total_repairs:
+            print(f"[vite_preview] Auto-healed {total_repairs} package/import/export issue(s) before retry.")
+            res = build_vite_bundle(healed, req.dependencies)
     return {
         "ok": res["ok"],
         "bundleId": res["bundle_id"],

@@ -23,13 +23,18 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr
     supabase_db_url: str
     frontend_url: str = "http://localhost:3000"
+    cors_origins: str = ""  # Optional comma-separated additional origins (e.g. custom domain)
+    cors_origin_regex: str | None = r"https://.*\.vercel\.app"
     admin_emails: str = "shivamarise68@gmail.com"
     max_repair_attempts: int = 5
     sandbox_provider: str = "sandpack"
-    nv_api_key: SecretStr
+    nv_api_key: SecretStr = Field(
+        validation_alias=AliasChoices("nvidia_api_key", "nv_api_key")
+    )
 
     # Model Swapping Configurations (Optional Overrides for Paid / Frontier Models)
-    coder_model: str | None = None       # e.g. "claude-3-7-sonnet", "gpt-4o", "gemini-2.5-pro", or "openrouter/anthropic/claude-3.7-sonnet"
+    coder_model: str | None = None       # e.g. "openrouter/deepseek/deepseek-v4.1-flash"
+    pro_coder_model: str | None = None   # Optional heavier Pro-only override (e.g. "claude-3-7-sonnet", "gpt-5")
     critic_model: str | None = None      # e.g. "claude-3-5-sonnet", "gpt-4o", "gemini-2.5-flash"
     fast_model_name: str | None = None   # e.g. "mistral-tiny", "gemini-flash-lite-latest", "gpt-4o-mini"
     anthropic_api_key: SecretStr | None = None
@@ -45,6 +50,21 @@ class Settings(BaseSettings):
             for e in (self.admin_emails or "").split(",")
             if e.strip()
         }
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        origins: list[str] = []
+        candidates = [
+            self.frontend_url,
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            *(self.cors_origins or "").split(","),
+        ]
+        for raw in candidates:
+            cleaned = (raw or "").strip().rstrip("/")
+            if cleaned and cleaned not in origins:
+                origins.append(cleaned)
+        return origins
 
     model_config = SettingsConfigDict(
         env_file=".env",

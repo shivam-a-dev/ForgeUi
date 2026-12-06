@@ -252,3 +252,81 @@ export async function prepareEditTurn(
     body: JSON.stringify({ turn_id: turnId }),
   });
 }
+
+export interface AuthProfileResponse {
+  id: string;
+  email: string;
+  full_name?: string | null;
+  role: 'admin' | 'user';
+  is_admin: boolean;
+  pro_access: boolean;
+  is_unlimited: boolean;
+  builds_used: number;
+  build_limit: number;
+  builds_remaining: number | null;
+  access_request_status: 'none' | 'pending' | 'approved' | 'rejected';
+}
+
+export interface AdminProAccessRequest {
+  id: string;
+  user_id?: string | null;
+  email: string;
+  full_name?: string | null;
+  company_name?: string | null;
+  note?: string | null;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewed_at?: string | null;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export async function getAuthProfile(): Promise<AuthProfileResponse> {
+  return await apiClient<AuthProfileResponse>('/auth/me');
+}
+
+export async function requestProAccess(
+  companyName: string,
+  note?: string
+): Promise<{
+  status: 'pending' | 'approved';
+  pro_access: boolean;
+  message: string;
+}> {
+  return await apiClient('/auth/request-pro-access', {
+    method: 'POST',
+    body: JSON.stringify({
+      company_name: companyName.trim(),
+      note: note?.trim() || undefined,
+    }),
+  });
+}
+
+export async function listAdminProRequests(): Promise<AdminProAccessRequest[]> {
+  const res = await apiClient<{ requests: AdminProAccessRequest[] }>('/auth/admin/pro-requests');
+  return res.requests || [];
+}
+
+export async function decideAdminProRequest(
+  requestId: string,
+  action: 'approve' | 'reject' | 'revoke'
+): Promise<{ id: string; status: string; pro_access: boolean }> {
+  return await apiClient(`/auth/admin/pro-requests/${requestId}/decision`, {
+    method: 'POST',
+    body: JSON.stringify({ action }),
+  });
+}
+
+export async function grantAdminProAccess(
+  email: string,
+  companyName?: string,
+  note?: string
+): Promise<{ email: string; status: string; pro_access: boolean }> {
+  return await apiClient('/auth/admin/pro-grant', {
+    method: 'POST',
+    body: JSON.stringify({
+      email: email.trim(),
+      company_name: companyName?.trim() || undefined,
+      note: note?.trim() || undefined,
+    }),
+  });
+}

@@ -556,6 +556,34 @@ FILES TO EMIT IN STAGE 1 (emit ONLY foundation & shared shell files in THIS EXAC
         on_file_streamed=_on_found_file if project_id else None,
     )
     all_files: dict[str, str] = dict(foundation_artifact.files_dict)
+    if "src/lib/store.tsx" not in all_files and "src/lib/store.ts" not in all_files:
+        all_files["src/lib/store.tsx"] = (
+            "import React, { createContext, useContext, useState } from 'react';\n\n"
+            "const StoreContext = createContext<any>(null);\n\n"
+            "export function StoreProvider({ children }: { children: React.ReactNode }) {\n"
+            "  const [user, setUser] = useState<any>({ id: 'demo-1', name: 'Alex Morgan', email: 'alex@company.com', role: 'Admin' });\n"
+            "  const [searchQuery, setSearchQuery] = useState('');\n"
+            "  const [dateRange, setDateRange] = useState('30d');\n"
+            "  const [activeFilter, setActiveFilter] = useState('all');\n"
+            "  const signIn = (email = 'alex@company.com') => setUser({ id: 'demo-1', name: email.split('@')[0], email, role: 'Admin' });\n"
+            "  const signOut = () => setUser(null);\n"
+            "  return (\n"
+            "    <StoreContext.Provider value={{ user, isAuthenticated: Boolean(user), searchQuery, setSearchQuery, dateRange, setDateRange, activeFilter, setActiveFilter, signIn, signOut }}>\n"
+            "      {children}\n"
+            "    </StoreContext.Provider>\n"
+            "  );\n"
+            "}\n\n"
+            "export function useStore() {\n"
+            "  const ctx = useContext(StoreContext);\n"
+            "  if (!ctx) {\n"
+            "    return { user: { id: 'demo-1', name: 'Alex Morgan', email: 'alex@company.com' }, isAuthenticated: true, searchQuery: '', setSearchQuery: () => {}, dateRange: '30d', setDateRange: () => {}, activeFilter: 'all', setActiveFilter: () => {}, signIn: () => {}, signOut: () => {} };\n"
+            "  }\n"
+            "  return ctx;\n"
+            "}\n\n"
+            "export const useAppStore = useStore;\n"
+            "export default useStore;\n"
+        )
+        print("[phased_codegen] Synthesized guaranteed fallback src/lib/store.tsx before Stage 2.")
     if crafted_motif_code:
         all_files["src/components/VisualMotif.tsx"] = crafted_motif_code
     if nav_pages and not _find_layout_info(all_files)[0]:
@@ -590,17 +618,35 @@ FILES TO EMIT IN STAGE 1 (emit ONLY foundation & shared shell files in THIS EXAC
         else ""
     )
 
-    with ThreadPoolExecutor(max_workers=len(batches)) as executor:
+    import contextvars
+
+    # Unified flagship OpenRouter stack handles concurrent batch streaming cleanly
+    pool_workers = len(batches)
+
+    def _run_batch_with_progress(batch_idx: int, batch_pages: list[dict]):
+        page_names = ", ".join(p.get("component_name") or p.get("file_path", "") for p in batch_pages)
+        _broadcast_progress(
+            project_id,
+            "generate_code",
+            f"Stage 2/3: Generating batch {batch_idx + 1}/{len(batches)} ({page_names})...",
+        )
+        return build_targeted_pages(
+            batch_pages,
+            all_files,
+            blueprint,
+            user_request,
+            motif_note,
+            project_id,
+            f"phased_batch_{batch_idx + 1}",
+        )
+
+    with ThreadPoolExecutor(max_workers=pool_workers) as executor:
         futures = {
             executor.submit(
-                build_targeted_pages,
+                contextvars.copy_context().run,
+                _run_batch_with_progress,
+                idx,
                 batch,
-                all_files,
-                blueprint,
-                user_request,
-                motif_note,
-                project_id,
-                f"phased_batch_{idx + 1}",
             ): (idx + 1, batch)
             for idx, batch in enumerate(batches)
         }

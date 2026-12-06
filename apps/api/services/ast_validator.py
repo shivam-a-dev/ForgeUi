@@ -201,8 +201,9 @@ try {
   const files = JSON.parse(input);
   const results = {};
   for (const [filepath, code] of Object.entries(files)) {
-    if (!filepath.endsWith(".tsx") && !filepath.endsWith(".jsx")) continue;
-    const sf = ts.createSourceFile(filepath, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    if (!filepath.endsWith(".tsx") && !filepath.endsWith(".jsx") && !filepath.endsWith(".ts")) continue;
+    const kind = filepath.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX;
+    const sf = ts.createSourceFile(filepath, code, ts.ScriptTarget.Latest, true, kind);
     const diags = sf.parseDiagnostics || [];
     if (diags.length > 0) {
       results[filepath] = diags.map(d => {
@@ -552,6 +553,8 @@ try {
     module: ts.ModuleKind.ESNext,
     jsx: ts.JsxEmit.ReactJSX,
     moduleResolution: ts.ModuleResolutionKind.Bundler,
+    baseUrl: cwd,
+    paths: { "@/*": ["./src/*"] },
     noEmit: true,
     skipLibCheck: true,
     allowJs: true
@@ -572,7 +575,7 @@ try {
     },
     realpath: (f) => path.resolve(f)
   };
-  const relevantCodes = new Set([1192, 2304, 2305, 2339, 2551, 2604, 2613, 2614, 2786]);
+  const relevantCodes = new Set([1192, 2304, 2305, 2339, 2448, 2451, 2454, 2551, 2604, 2613, 2614, 2786]);
   const prog = ts.createProgram(Object.keys(vfs), options, host);
   const out = {};
   for (const sf of prog.getSourceFiles()) {
@@ -669,6 +672,446 @@ def extract_data_contract_context(files: dict[str, str], max_chars: int = 6000) 
     return "\n\n".join(parts)
 
 
+_INSTALLED_TEMPLATE_PACKAGES_CACHE: set[str] | None = None
+
+
+def _get_installed_template_packages() -> set[str]:
+    """Reads the single-source-of-truth dependency allowlist directly from vite_template/package.json."""
+    global _INSTALLED_TEMPLATE_PACKAGES_CACHE
+    if _INSTALLED_TEMPLATE_PACKAGES_CACHE is not None:
+        return _INSTALLED_TEMPLATE_PACKAGES_CACHE
+
+    pkg_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "vite_template", "package.json")
+    pkgs: set[str] = {"react", "react-dom", "lucide-react"}
+    try:
+        with open(pkg_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for section in ("dependencies", "devDependencies"):
+            pkgs.update((data.get(section) or {}).keys())
+    except Exception as err:
+        print(f"[ast_validator] Could not read vite_template/package.json: {err}")
+    _INSTALLED_TEMPLATE_PACKAGES_CACHE = pkgs
+    return pkgs
+
+
+def _resolve_foreign_icon_to_lucide(raw_icon: str, lucide_exports: set[str]) -> str:
+    """Maps any foreign icon name (Heroicons v1/v2, react-icons, Tabler, etc.) to a verified lucide-react export."""
+    cleaned = raw_icon.strip()
+    # Strip common library suffixes/prefixes (XIcon -> X, DotsVerticalIcon -> DotsVertical, FiSearch -> Search)
+    base = re.sub(r"(?:Outline|Solid|Mini|Micro|Filled|Icon)$", "", cleaned)
+    base = re.sub(r"^(?:Hi2?|Fi|Fa6?|Md|Bi|Bs|Ai|Ri|Io5?|Tb|Si|Lu|Pi)(?=[A-Z])", "", base)
+    if not base:
+        base = cleaned
+
+    explicit_aliases = {
+        "X": "X",
+        "XMark": "X",
+        "XCircle": "XCircle",
+        "Close": "X",
+        "DotsVertical": "MoreVertical",
+        "EllipsisVertical": "MoreVertical",
+        "DotsHorizontal": "MoreHorizontal",
+        "EllipsisHorizontal": "MoreHorizontal",
+        "PencilAlt": "Pencil",
+        "PencilSquare": "SquarePen",
+        "Cog": "Settings",
+        "Cog6Tooth": "Settings",
+        "Cog8Tooth": "Settings",
+        "Adjustments": "SlidersHorizontal",
+        "AdjustmentsHorizontal": "SlidersHorizontal",
+        "AdjustmentsVertical": "SlidersVertical",
+        "ChartBar": "BarChart3",
+        "ChartPie": "PieChart",
+        "PresentationChartLine": "LineChart",
+        "DocumentText": "FileText",
+        "Document": "File",
+        "Exclamation": "AlertTriangle",
+        "ExclamationTriangle": "AlertTriangle",
+        "ExclamationCircle": "AlertCircle",
+        "InformationCircle": "Info",
+        "Refresh": "RefreshCw",
+        "ArrowPath": "RefreshCw",
+        "SwitchHorizontal": "ArrowLeftRight",
+        "ArrowsRightLeft": "ArrowLeftRight",
+        "Menu": "Menu",
+        "Bars3": "Menu",
+        "ViewGrid": "LayoutGrid",
+        "Squares2X2": "LayoutGrid",
+        "Home": "Home",
+        "MagnifyingGlass": "Search",
+        "Search": "Search",
+        "PlusSm": "Plus",
+        "MinusSm": "Minus",
+        "Trash": "Trash2",
+        "Logout": "LogOut",
+        "Login": "LogIn",
+        "ArrowRightOnRectangle": "LogOut",
+        "ArrowLeftOnRectangle": "LogIn",
+        "UserCircle": "CircleUser",
+        "UserGroup": "Users",
+        "CheckCircle": "CheckCircle2",
+        "Bell": "Bell",
+        "Calendar": "Calendar",
+        "Clock": "Clock",
+        "CreditCard": "CreditCard",
+        "CurrencyDollar": "DollarSign",
+        "CloudDownload": "Download",
+        "CloudUpload": "Upload",
+        "ArrowDownTray": "Download",
+        "ArrowUpTray": "Upload",
+        "ChevronDown": "ChevronDown",
+        "ChevronUp": "ChevronUp",
+        "ChevronLeft": "ChevronLeft",
+        "ChevronRight": "ChevronRight",
+        "ArrowUp": "ArrowUp",
+        "ArrowDown": "ArrowDown",
+        "ArrowLeft": "ArrowLeft",
+        "ArrowRight": "ArrowRight",
+        "TrendingUp": "TrendingUp",
+        "TrendingDown": "TrendingDown",
+        "ArrowTrendingUp": "TrendingUp",
+        "ArrowTrendingDown": "TrendingDown",
+        "Eye": "Eye",
+        "EyeOff": "EyeOff",
+        "EyeSlash": "EyeOff",
+        "Filter": "Filter",
+        "Funnel": "Filter",
+        "Sparkles": "Sparkles",
+        "LightningBolt": "Zap",
+        "Bolt": "Zap",
+        "Sun": "Sun",
+        "Moon": "Moon",
+        "ShieldCheck": "ShieldCheck",
+        "LockClosed": "Lock",
+        "LockOpen": "Unlock",
+        "Mail": "Mail",
+        "Envelope": "Mail",
+        "GlobeAlt": "Globe",
+        "Link": "Link",
+        "ExternalLink": "ExternalLink",
+        "ClipboardCopy": "Copy",
+        "DocumentDuplicate": "Copy",
+        "Star": "Star",
+        "Heart": "Heart",
+        "Tag": "Tag",
+        "Folder": "Folder",
+        "Code": "Code2",
+        "Terminal": "Terminal",
+    }
+
+    if base in explicit_aliases:
+        cand = explicit_aliases[base]
+        if not lucide_exports or cand in lucide_exports:
+            return cand
+    if lucide_exports and base in lucide_exports:
+        return base
+    if lucide_exports and cleaned in lucide_exports:
+        return cleaned
+    return _pick_lucide_fallback(base)
+
+
+def heal_disallowed_package_imports(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """
+    Package-driven single-stack compiler guard backed by `vite_template/package.json`.
+    Any import from a non-installed icon library (`@heroicons/react*`, `react-icons*`,
+    `@tabler/icons*`, `@radix-ui/react-icons`, `phosphor-react`, `@phosphor-icons/*`, etc.)
+    is deterministically rewritten to verified `lucide-react` imports preserving local alias names.
+    """
+    installed = _get_installed_template_packages()
+    lucide_exports = _get_lucide_exports()
+    repaired = dict(files)
+    repairs: list[str] = []
+
+    icon_pkg_markers = (
+        "@heroicons/",
+        "react-icons",
+        "@tabler/icons",
+        "@radix-ui/react-icons",
+        "phosphor-react",
+        "@phosphor-icons/",
+        "@mui/icons-material",
+        "feather-icons",
+        "react-feather",
+    )
+
+    import_stmt_re = re.compile(
+        r"""^([ \t]*)import\s+(?P<clause>[^;\n]+?)\s+from\s+['"](?P<spec>[^'"]+)['"]\s*;?""",
+        re.MULTILINE,
+    )
+
+    for fpath, code in list(repaired.items()):
+        if not isinstance(code, str) or not fpath.endswith((".tsx", ".ts", ".jsx", ".js")):
+            continue
+
+        file_changes: list[str] = []
+
+        def _rewrite_pkg(match: re.Match) -> str:
+            indent = match.group(1)
+            clause = match.group("clause").strip()
+            spec = match.group("spec").strip()
+
+            # Skip relative, alias, and CSS imports
+            if spec.startswith((".", "@/", "/", "http:", "https:")) or spec.endswith(".css"):
+                return match.group(0)
+
+            root_pkg = "/".join(spec.split("/")[:2]) if spec.startswith("@") else spec.split("/")[0]
+            if root_pkg in installed:
+                return match.group(0)
+
+            is_icon_pkg = any(spec.startswith(m) or root_pkg.startswith(m) for m in icon_pkg_markers) or "icon" in root_pkg.lower()
+            if not is_icon_pkg:
+                return match.group(0)
+
+            lucide_specs: list[str] = []
+
+            # Named imports: import { DotsVerticalIcon, XIcon as Close } from '@heroicons/react/24/outline'
+            brace_m = re.search(r"\{([^}]+)\}", clause)
+            if brace_m:
+                for raw_part in brace_m.group(1).split(","):
+                    tok = raw_part.strip()
+                    if not tok:
+                        continue
+                    if " as " in tok:
+                        orig, alias = [p.strip() for p in tok.split(" as ", 1)]
+                    else:
+                        orig, alias = tok, tok
+                    orig_clean = re.sub(r"^type\s+", "", orig).strip()
+                    if not re.match(r"^[A-Za-z_]\w*$", orig_clean):
+                        continue
+                    mapped = _resolve_foreign_icon_to_lucide(orig_clean, lucide_exports)
+                    lucide_specs.append(f"{mapped} as {alias}" if mapped != alias else mapped)
+
+            # Default import: import XIcon from '@heroicons/react/outline/XIcon'
+            before_brace = clause.split("{")[0].replace(",", "").strip()
+            if before_brace and not before_brace.startswith("*") and re.match(r"^[A-Za-z_]\w*$", before_brace):
+                # Prefer explicit subpath icon name if present (e.g. .../XIcon -> XIcon)
+                sub_hint = spec.rsplit("/", 1)[-1] if "/" in spec else before_brace
+                hint = sub_hint if re.match(r"^[A-Z][A-Za-z0-9_]*$", sub_hint) else before_brace
+                mapped = _resolve_foreign_icon_to_lucide(hint, lucide_exports)
+                lucide_specs.append(f"{mapped} as {before_brace}" if mapped != before_brace else mapped)
+
+            if not lucide_specs:
+                return match.group(0)
+
+            file_changes.append(f"rewrote '{spec}' -> lucide-react ({', '.join(lucide_specs[:4])})")
+            return f"{indent}import {{ {', '.join(lucide_specs)} }} from 'lucide-react';"
+
+        new_code = import_stmt_re.sub(_rewrite_pkg, code)
+        if new_code != code:
+            repaired[fpath] = new_code
+            repairs.append(f"Single-stack icon heal in {fpath}: {'; '.join(file_changes)}")
+
+    return repaired, repairs
+
+
+def heal_missing_relative_imports(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """
+    Deterministic VFS guard preventing Vite `Could not resolve "./..." from "src/..."` crashes:
+    1. Resolves every relative import (`./...` or `../...`) against existing VFS files.
+    2. If a case-insensitive or basename match exists, rewrites the import path cleanly.
+    3. If the target page/component file genuinely does not exist, synthesizes a clean
+       valid TSX component preserving every imported default & named symbol so Vite always compiles.
+    """
+    import posixpath
+
+    repaired = dict(files)
+    repairs: list[str] = []
+
+    def _exists_in_vfs(base_no_ext: str) -> str | None:
+        candidates = [
+            base_no_ext,
+            f"{base_no_ext}.tsx",
+            f"{base_no_ext}.ts",
+            f"{base_no_ext}.jsx",
+            f"{base_no_ext}.js",
+            f"{base_no_ext}/index.tsx",
+            f"{base_no_ext}/index.ts",
+            f"{base_no_ext}/index.jsx",
+            f"{base_no_ext}/index.js",
+        ]
+        for c in candidates:
+            if c in repaired:
+                return c
+        return None
+
+    # Build lowercase lookup map (path without extension -> real path)
+    lower_map: dict[str, str] = {}
+    basename_map: dict[str, list[str]] = {}
+    for fp in list(repaired.keys()):
+        if not fp.endswith((".tsx", ".ts", ".jsx", ".js")):
+            continue
+        no_ext = re.sub(r"\.(?:tsx|ts|jsx|js)$", "", fp)
+        lower_map[no_ext.lower()] = fp
+        stem = posixpath.basename(no_ext).lower()
+        if stem not in ("index", "app", "main", "utils", "types", "data"):
+            basename_map.setdefault(stem, []).append(fp)
+
+    import_re = re.compile(
+        r"""import\s+(?P<clause>[^;\n]+?)\s+from\s+['"](?P<spec>(?:\.\.?/|@/)[^'"]+)['"]""",
+        re.MULTILINE,
+    )
+
+    for fpath in list(repaired.keys()):
+        code = repaired.get(fpath)
+        if not isinstance(code, str) or not fpath.endswith((".tsx", ".ts", ".jsx", ".js")):
+            continue
+        cur_dir = posixpath.dirname(fpath) or "src"
+
+        def _replace_import(match: re.Match) -> str:
+            clause = match.group("clause").strip()
+            spec = match.group("spec").strip()
+            # Skip CSS/asset imports
+            if re.search(r"\.(?:css|scss|svg|png|jpg|jpeg|webp|gif|json)$", spec, re.IGNORECASE):
+                return match.group(0)
+
+            if spec.startswith("@/"):
+                resolved = posixpath.normpath(posixpath.join("src", spec[2:]))
+            else:
+                resolved = posixpath.normpath(posixpath.join(cur_dir, spec))
+            resolved_no_ext = re.sub(r"\.(?:tsx|ts|jsx|js)$", "", resolved)
+            if _exists_in_vfs(resolved_no_ext):
+                return match.group(0)
+
+            # 1. Try case-insensitive path match or unique basename match
+            matched_fp = lower_map.get(resolved_no_ext.lower())
+            if not matched_fp:
+                stem = posixpath.basename(resolved_no_ext).lower()
+                hits = basename_map.get(stem) or []
+                if len(hits) == 1:
+                    matched_fp = hits[0]
+
+            if matched_fp:
+                rel = posixpath.relpath(re.sub(r"\.(?:tsx|ts|jsx|js)$", "", matched_fp), cur_dir)
+                if not rel.startswith("."):
+                    rel = f"./{rel}"
+                repairs.append(f"Rewrote broken import '{spec}' -> '{rel}' in {fpath}")
+                return match.group(0).replace(spec, rel)
+
+            # 2. Auto-create missing local module with exact imported exports
+            if resolved_no_ext.startswith("src/"):
+                # Parse default & named imports from clause
+                default_name = None
+                named_syms: list[str] = []
+                brace_m = re.search(r"\{([^}]+)\}", clause)
+                if brace_m:
+                    for part in brace_m.group(1).split(","):
+                        tok = part.strip().split(" as ")[0].strip()
+                        tok = re.sub(r"^type\s+", "", tok).strip()
+                        if re.match(r"^[A-Za-z_]\w*$", tok):
+                            named_syms.append(tok)
+                before_brace = clause.split("{")[0].replace(",", "").strip()
+                if before_brace and not before_brace.startswith("*") and re.match(r"^[A-Za-z_]\w*$", before_brace):
+                    default_name = before_brace
+
+                if resolved_no_ext == "src/lib/store":
+                    target_fp = "src/lib/store.tsx"
+                    if target_fp not in repaired:
+                        extra_exports = "\n".join(
+                            f"export const {sym}: any = useStore;"
+                            for sym in named_syms
+                            if sym not in ("StoreProvider", "useStore", "useAppStore", "AppProvider")
+                        )
+                        repaired[target_fp] = (
+                            "import React, { createContext, useContext, useState } from 'react';\n\n"
+                            "const StoreContext = createContext<any>(null);\n\n"
+                            "function createFallbackState() {\n"
+                            "  return {\n"
+                            "    user: { id: 'demo', name: 'Alex Morgan', email: 'alex@company.com', role: 'Admin' },\n"
+                            "    isAuthenticated: true,\n"
+                            "    searchQuery: '',\n"
+                            "    dateRange: '30d',\n"
+                            "    theme: 'light',\n"
+                            "    items: [],\n"
+                            "    notifications: [],\n"
+                            "    setSearchQuery: () => {},\n"
+                            "    setDateRange: () => {},\n"
+                            "    toggleTheme: () => {},\n"
+                            "    signIn: () => {},\n"
+                            "    signOut: () => {},\n"
+                            "  };\n"
+                            "}\n\n"
+                            "export function StoreProvider({ children }: { children: React.ReactNode }) {\n"
+                            "  const [state, setState] = useState<Record<string, any>>(createFallbackState);\n"
+                            "  const value = new Proxy(state, {\n"
+                            "    get(target, prop: string) {\n"
+                            "      if (prop in target) return target[prop];\n"
+                            "      if (prop.startsWith('set') || prop.startsWith('toggle') || prop.startsWith('add') || prop.startsWith('update') || prop.startsWith('delete') || prop.startsWith('remove')) {\n"
+                            "        return (..._args: any[]) => setState((prev) => ({ ...prev }));\n"
+                            "      }\n"
+                            "      return [];\n"
+                            "    },\n"
+                            "  });\n"
+                            "  return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;\n"
+                            "}\n\n"
+                            "export function useStore(): any {\n"
+                            "  const ctx = useContext(StoreContext);\n"
+                            "  if (ctx) return ctx;\n"
+                            "  return createFallbackState();\n"
+                            "}\n\n"
+                            "export const useAppStore = useStore;\n"
+                            "export const AppProvider = StoreProvider;\n"
+                            f"{extra_exports}\n"
+                            "export default useStore;\n"
+                        )
+                        lower_map[resolved_no_ext.lower()] = target_fp
+                        repairs.append(f"Auto-created missing shared store {target_fp} imported by {fpath}")
+                elif resolved_no_ext.startswith("src/lib/"):
+                    target_fp = f"{resolved_no_ext}.ts"
+                    if target_fp not in repaired:
+                        stub_lines = [
+                            f"export const {sym}: any = (..._args: any[]) => ({{}});"
+                            for sym in named_syms
+                        ]
+                        if default_name and default_name not in named_syms:
+                            stub_lines.append(f"const {default_name}: any = {{}};")
+                            stub_lines.append(f"export default {default_name};")
+                        else:
+                            stub_lines.append("export default {};")
+                        repaired[target_fp] = "\n".join(stub_lines) + "\n"
+                        lower_map[resolved_no_ext.lower()] = target_fp
+                        repairs.append(f"Auto-created missing lib module {target_fp} imported by {fpath}")
+                else:
+                    target_fp = f"{resolved_no_ext}.tsx"
+                    if target_fp not in repaired:
+                        stem_name = re.sub(r"[^A-Za-z0-9_]", "", posixpath.basename(resolved_no_ext)) or "SectionView"
+                        if not stem_name[0].isalpha():
+                            stem_name = f"View{stem_name}"
+                        primary = default_name or (named_syms[0] if named_syms else stem_name)
+                        title = re.sub(r"(?<!^)(?=[A-Z])", " ", primary).strip()
+
+                        stub_lines = [
+                            "import React from 'react';",
+                            "",
+                            f"export function {primary}(_props: Record<string, any>) {{",
+                            "  return (",
+                            '    <div className="p-6 md:p-8 space-y-4">',
+                            '      <div className="rounded-2xl border border-border bg-card p-6 shadow-sm">',
+                            f'        <h2 className="text-xl font-semibold text-foreground">{title}</h2>',
+                            '        <p className="mt-2 text-sm text-muted-foreground">',
+                            f"          {title} overview — ask ForgeUI to expand this view with custom widgets and data.",
+                            "        </p>",
+                            "      </div>",
+                            "    </div>",
+                            "  );",
+                            "}",
+                        ]
+                        for sym in named_syms:
+                            if sym != primary:
+                                stub_lines.append(f"export const {sym} = {primary};")
+                        stub_lines.append(f"export default {primary};")
+                        repaired[target_fp] = "\n".join(stub_lines) + "\n"
+                        lower_map[resolved_no_ext.lower()] = target_fp
+                        repairs.append(f"Auto-created missing local module {target_fp} imported by {fpath}")
+
+            return match.group(0)
+
+        updated_code = import_re.sub(_replace_import, code)
+        if updated_code != code:
+            repaired[fpath] = updated_code
+
+    return repaired, repairs
+
+
 def validate_and_autofix_vfs(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
     """
     Validates baseline project files in the VFS and runs pre-flight healing:
@@ -761,10 +1204,34 @@ export function cn(...inputs: any[]) {
                 repaired_files[fpath] = healed_code
                 issues.append(f"Prop fallback safety in {fpath}: {', '.join(prop_repairs)}")
 
+    # 3.6. Deterministic auto-import of `cn` when used without import/declaration
+    for fpath, code in list(repaired_files.items()):
+        if not isinstance(code, str) or not fpath.endswith((".tsx", ".jsx")) or fpath == "src/lib/utils.ts":
+            continue
+        if re.search(r"\bcn\s*\(", code) and not re.search(
+            r"(?:\bimport\b[^;\n]*\bcn\b|\bfunction\s+cn\b|\bconst\s+cn\s*=)", code
+        ):
+            cur_dir = posixpath.dirname(fpath) or "src"
+            rel_utils = posixpath.relpath("src/lib/utils", cur_dir)
+            if not rel_utils.startswith("."):
+                rel_utils = f"./{rel_utils}"
+            repaired_files[fpath] = f"import {{ cn }} from '{rel_utils}';\n{code}"
+            issues.append(f"Auto-imported missing `cn` helper in {fpath}")
+
+    # 3.7. Package-driven single-stack icon & dependency sanitizer (backed by vite_template/package.json)
+    repaired_files, pkg_repairs = heal_disallowed_package_imports(repaired_files)
+    if pkg_repairs:
+        issues.extend(pkg_repairs)
+
     # 3.8. Universal ESM Export/Import Normalization & Lucide Icon Verification
     repaired_files, esm_repairs = heal_esm_exports_and_imports(repaired_files)
     if esm_repairs:
         issues.extend(esm_repairs)
+
+    # 3.9. Deterministic Missing Relative Import Healer (prevents `Could not resolve "./pages/..."` Vite crashes)
+    repaired_files, missing_imp_repairs = heal_missing_relative_imports(repaired_files)
+    if missing_imp_repairs:
+        issues.extend(missing_imp_repairs)
 
     # 4. Automated Dual-Theme Hygiene Sanitizer (ONLY when an actual dark/light toggle exists in the app)
     has_theme_toggle = any(

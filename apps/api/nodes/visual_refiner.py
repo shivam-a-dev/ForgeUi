@@ -64,9 +64,11 @@ CORE DESIGN & REFINEMENT DIRECTIVES:
    - Replace fixed column layouts with responsive stacks: `grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3` or `flex flex-col md:flex-row`.
    - Prevent horizontal scrolling: ensure no element exceeds viewport width (use `max-w-full`, `overflow-x-clip`).
    - If mobile navigation or drawer is mentioned, ensure the toggle button opens a clean slide-over drawer with backdrop overlay.
-4. ZERO SYNTAX CORRUPTION:
+4. ZERO SYNTAX CORRUPTION & OPINIONATED STACK ONLY:
    - Return COMPLETE, working TypeScript/TSX code for the modified files.
    - Ensure all JSX tags, parentheses, and template literal backticks match cleanly.
+   - Use ONLY `lucide-react` for icons (NEVER import `@heroicons/react`, `react-icons`, or uninstalled npm packages).
+   - Allowed external packages ONLY: `react`, `react-dom`, `react-router-dom`, `lucide-react`, `recharts`, `framer-motion`, `date-fns`, `clsx`, `tailwind-merge`, `@tanstack/react-table`, `canvas-confetti`.
 
 CURRENT TARGET FILES:
 {target_files_context}
@@ -417,6 +419,24 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
             if css_fixes:
                 updated_files["src/index.css"] = calibrated_css
                 print(f"[visual_refiner] Token Sanity Guard calibrated src/index.css: {css_fixes}")
+
+        # Transactional Vite Build Gate: NEVER allow visual refinement to regress a working build into a broken build
+        from services.vite_builder import build_vite_bundle
+        deps = dict(state.get("generated_dependencies") or {})
+        post_build = build_vite_bundle(updated_files, deps)
+        if not post_build.get("ok"):
+            prev_build = build_vite_bundle(generated_files, deps)
+            if prev_build.get("ok"):
+                print(
+                    f"[visual_refiner] Transactional Vite gate REJECTED refiner patch "
+                    f"({str(post_build.get('error', ''))[:160]}). Preserving last working build."
+                )
+                return {
+                    "generated_files": generated_files,
+                    "react_code": generated_files.get("src/App.tsx") or state.get("react_code") or "",
+                    "render_error": None,
+                    "status": "code_generated",
+                }
 
         from services.static_auditor import audit_static_codebase
         refreshed_static = audit_static_codebase(updated_files, blueprint)

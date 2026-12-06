@@ -1,4 +1,5 @@
 # api/schemas.py
+from typing import Literal
 from pydantic import BaseModel, Field
 from datetime import datetime
 
@@ -7,6 +8,10 @@ class GenerateRequest(BaseModel):
     user_request: str = Field(..., description="The user's product idea or prompt")
     attached_files: list[str] = Field(default_factory=list, description="Optional list of attached filenames")
     mode: str = "plan"
+    model_tier: Literal["free", "pro"] = Field(
+        default="free",
+        description="Requested LLM tier ('free' = Standard free models, 'pro' = Gated frontier models).",
+    )
     turn_id: str | None = Field(default=None, description="Client turn ID for idempotency and history reconciliation")
     preferred_theme: str | None = Field(default=None, description="Preferred theme mode: 'light', 'dark', or 'auto'")
     include_theme_toggle: bool | None = Field(default=None, description="Whether to explicitly generate an interactive in-app theme toggle button")

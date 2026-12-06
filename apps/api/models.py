@@ -1,11 +1,116 @@
 # models.py
 import os
+from collections.abc import Sequence
+from contextvars import ContextVar, Token
+from typing import Any, Literal
+from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_mistralai import ChatMistralAI
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_openai import ChatOpenAI
 from config import get_settings
 
 settings = get_settings()
+
+ModelTier = Literal["free", "pro"]
+current_model_tier: ContextVar[ModelTier] = ContextVar("forge_model_tier", default="free")
+
+
+def get_model_tier() -> ModelTier:
+    tier = current_model_tier.get()
+    return "pro" if tier == "pro" else "free"
+
+
+def set_model_tier(tier: str | None) -> Token[ModelTier]:
+    normalized: ModelTier = "pro" if (tier or "").strip().lower() == "pro" else "free"
+    return current_model_tier.set(normalized)
+
+
+def reset_model_tier(token: Token[ModelTier]) -> None:
+    current_model_tier.reset(token)
+
+
+class TieredModelProxy(Runnable[Any, Any]):
+    """
+    Context-aware LangChain Runnable proxy that dynamically routes every call
+    to `free_model` when `current_model_tier == 'free'` and `pro_model` when `'pro'`.
+    Preserves tier isolation across `.with_structured_output()`, `.bind_tools()`, and `.with_fallbacks()`.
+    """
+
+    def __init__(self, free_llm: Any, pro_llm: Any, label: str = "tiered"):
+        super().__init__()
+        self._free_llm = free_llm
+        self._pro_llm = pro_llm
+        self._label = label
+
+    def _active(self) -> Any:
+        return self._pro_llm if get_model_tier() == "pro" else self._free_llm
+
+    @property
+    def model_name(self) -> str:
+        active = self._active()
+        return str(getattr(active, "model_name", getattr(active, "model", self._label)))
+
+    def invoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
+        return self._active().invoke(input, config=config, **kwargs)
+
+    async def ainvoke(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any) -> Any:
+        return await self._active().ainvoke(input, config=config, **kwargs)
+
+    def stream(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any):
+        return self._active().stream(input, config=config, **kwargs)
+
+    async def astream(self, input: Any, config: RunnableConfig | None = None, **kwargs: Any):
+        async for chunk in self._active().astream(input, config=config, **kwargs):
+            yield chunk
+
+    def with_structured_output(self, *args: Any, **kwargs: Any) -> "TieredModelProxy":
+        return TieredModelProxy(
+            self._free_llm.with_structured_output(*args, **kwargs),
+            self._pro_llm.with_structured_output(*args, **kwargs),
+            label=f"{self._label}:structured",
+        )
+
+    def bind_tools(self, *args: Any, **kwargs: Any) -> "TieredModelProxy":
+        return TieredModelProxy(
+            self._free_llm.bind_tools(*args, **kwargs),
+            self._pro_llm.bind_tools(*args, **kwargs),
+            label=f"{self._label}:tools",
+        )
+
+    def with_fallbacks(self, fallbacks: Sequence[Any], **kwargs: Any) -> "TieredModelProxy":
+        return TieredModelProxy(
+            self._free_llm.with_fallbacks(fallbacks, **kwargs),
+            self._pro_llm.with_fallbacks(fallbacks, **kwargs),
+            label=f"{self._label}:fallbacks",
+        )
+
+
+class TieredCandidateList(Sequence[Any]):
+    """
+    Dynamic sequence of LLM candidates that returns strictly free-tier models on 'free'
+    and ranked OpenRouter frontier models on 'pro'.
+    """
+
+    def __init__(self, free_candidates: list[Any], pro_candidates: list[Any]):
+        self._free = list(free_candidates)
+        self._pro = list(pro_candidates)
+
+    def _active(self) -> list[Any]:
+        return self._pro if get_model_tier() == "pro" else self._free
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._active()[index]
+
+    def __len__(self) -> int:
+        return len(self._active())
+
+    def __iter__(self):
+        return iter(self._active())
+
+    def __repr__(self) -> str:
+        tier = get_model_tier()
+        names = [getattr(m, "model_name", getattr(m, "model", type(m).__name__)) for m in self._active()]
+        return f"TieredCandidateList(tier={tier!r}, models={names!r})"
 
 
 def _default_openrouter_extra_body(model_slug: str) -> dict | None:
@@ -102,6 +207,33 @@ def build_chat_model(
             max_retries=2,
         )
 
+    # 2b. NVIDIA NIM (Nemotron / MiniMax / NVIDIA Build API — OpenAI-compatible)
+    if clean_lower.startswith("nvidia/") or clean_lower.startswith("nim/"):
+        target_model = clean_name.replace("nim/", "")
+        nv_key = (
+            settings.nv_api_key.get_secret_value()
+            if getattr(settings, "nv_api_key", None)
+            else (os.getenv("NVIDIA_API_KEY") or os.getenv("NV_API_KEY"))
+        )
+        nv_kwargs: dict = dict(
+            model=target_model,
+            api_key=nv_key,
+            base_url="https://integrate.api.nvidia.com/v1",
+            temperature=temperature,
+            timeout=timeout,
+            max_retries=max_retries,
+        )
+        if max_tokens is not None:
+            nv_kwargs["max_tokens"] = max_tokens
+        effective_extra = (
+            extra_body
+            if extra_body is not None
+            else {"chat_template_kwargs": {"enable_thinking": False}}
+        )
+        if effective_extra:
+            nv_kwargs["extra_body"] = effective_extra
+        return ChatOpenAI(**nv_kwargs)
+
     # 3. OpenRouter explicitly prefixed
     if clean_lower.startswith("openrouter/") or ("/" in clean_name and not clean_lower.startswith("groq/")):
         target_model = clean_name.replace("openrouter/", "")
@@ -144,17 +276,22 @@ def build_chat_model(
             max_retries=2,
         )
 
-    # 6. Groq
+    # 6. Groq (OpenAI-compatible LPU endpoint — zero extra langchain_groq dependency)
     if clean_lower.startswith("groq/"):
         target_model = clean_name.replace("groq/", "")
-        from langchain_groq import ChatGroq
-        return ChatGroq(
+        groq_kwargs: dict = dict(
             model=target_model,
             api_key=settings.groq_api_key.get_secret_value(),
+            base_url="https://api.groq.com/openai/v1",
             temperature=temperature,
             timeout=timeout,
-            max_retries=2,
+            max_retries=max_retries,
         )
+        if max_tokens is not None:
+            groq_kwargs["max_tokens"] = max_tokens
+        if extra_body:
+            groq_kwargs["extra_body"] = extra_body
+        return ChatOpenAI(**groq_kwargs)
 
     # Default fallback
     return ChatGoogleGenerativeAI(
@@ -166,11 +303,28 @@ def build_chat_model(
     )
 
 
-# ── Ranked Ultra-Cheap Native-Vision OpenRouter Stack (UI & Code Quality Critical) ──
-# 1. GLM-5.3 Flash       — tuned for landing pages, visual fidelity & screenshot-to-code (~$0.036/$0.08-0.50 per M)
-# 2. DeepSeek V4.1 Flash — fast fallback with strong React/TS reliability (~$0.05/$0.20 per M)
+# ── Fast Free Utility Helpers (Guardrail, Router, Clarify, Summary, Titles, Specialist Workers) ──
+# Uses ultra-fast free NVIDIA Nemotron Lightning (0.82s) first with instant OpenRouter fallback.
+free_nemotron_lightning = build_chat_model(
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    temperature=0.0,
+    timeout=30,
+    max_retries=0,
+    max_tokens=8192,
+)
+free_gemini_lite = ChatGoogleGenerativeAI(
+    model="gemini-flash-lite-latest",
+    api_key=settings.gemini_api_key.get_secret_value(),
+    timeout=25,
+    max_retries=0,
+)
+
+# ── UNIFIED FLAGSHIP OPENROUTER STACK (Standard 3-Build Beta + Unlimited Pro) ──
+# 1. DeepSeek V4.1 Flash — fast, reliable multi-file React/TS (~$0.05/$0.20 per M)
+# 2. GLM-5.3 Flash       — native vision, tuned for landing pages & visual fidelity (~$0.036/$0.08-0.50 per M)
 # 3. GPT-6 Luna          — rock-solid structured output fallback (~$0.10/$0.50 per M)
-# Note: Avoid `:floor` routing — it pins to congested slow providers that stall 95s+ mid-stream.
+# Standard accounts are protected by a strict 3-successful-build Beta quota in Postgres;
+# Approved Pro accounts & Admin get unlimited builds (and optional PRO_CODER_MODEL override).
 or_glm_flash = build_chat_model(
     "openrouter/z-ai/glm-5.3-flash",
     timeout=90,
@@ -200,94 +354,134 @@ or_gpt_luna = build_chat_model(
 
 openrouter_ranked_stack = [or_deepseek_flash, or_glm_flash, or_gpt_luna]
 openrouter_vision_stack = [or_glm_flash, or_gpt_luna, or_deepseek_flash]
-svg_craft_model_candidates = [or_glm_svg_craft, or_deepseek_flash, or_gpt_luna]
+pro_svg_craft_candidates = [or_glm_svg_craft, or_deepseek_flash, or_gpt_luna]
 
 # 1. Fast & Cheap Utility Stack (Guardrail, Title, Summary, Clarify, Text Router)
-# Uses FREE Google Gemini Flash Lite first (zero impact on UI quality), failing over immediately on 503/429.
-fast_gemini = ChatGoogleGenerativeAI(
-    model="gemini-flash-lite-latest",
-    api_key=settings.gemini_api_key.get_secret_value(),
-    timeout=20,
-    max_retries=0,
-)
-
 fast_override = getattr(settings, "fast_model_name", None) or os.getenv("FAST_MODEL")
 if fast_override:
     try:
-        fast_model = build_chat_model(fast_override, timeout=20, max_retries=0).with_fallbacks(
-            [fast_gemini, or_deepseek_flash, or_gpt_luna]
+        shared_fast_model = build_chat_model(fast_override, timeout=20, max_retries=0).with_fallbacks(
+            [free_nemotron_lightning, free_gemini_lite, or_deepseek_flash, or_gpt_luna]
         )
         print(f"[models] Custom fast model configured: {fast_override}")
     except Exception as e:
         print(f"[models] Error configuring custom fast model {fast_override}: {e}. Using default.")
-        fast_model = fast_gemini.with_fallbacks([or_deepseek_flash, or_gpt_luna])
+        shared_fast_model = free_nemotron_lightning.with_fallbacks([free_gemini_lite, or_deepseek_flash, or_gpt_luna])
 else:
-    fast_model = fast_gemini.with_fallbacks([or_deepseek_flash, or_gpt_luna])
+    shared_fast_model = free_nemotron_lightning.with_fallbacks([free_gemini_lite, or_deepseek_flash, or_gpt_luna])
 
-# 2. Free-First Utility Reasoning Stack (syntax_fixer, ast_validator, qa_agent, content_inventory, micro-patches)
-# Drops flaky Gemini 3.5 models; uses free gemini-flash-lite-latest first with instant OpenRouter failover.
-gemini_primary = ChatGoogleGenerativeAI(
-    model="gemini-flash-lite-latest",
-    api_key=settings.gemini_api_key.get_secret_value(),
-    timeout=45,
-    max_retries=0,
+fast_model = TieredModelProxy(shared_fast_model, shared_fast_model, label="fast_model")
+
+# 2. Utility Reasoning Stack (syntax_fixer, ast_validator, qa_agent, content_inventory, micro-patches)
+gemini_primary = free_gemini_lite
+gemini_lite = free_gemini_lite
+
+shared_reasoning_candidates = list(openrouter_ranked_stack)
+shared_reasoning_model = or_deepseek_flash.with_fallbacks([or_glm_flash, or_gpt_luna])
+
+reasoning_model_candidates = TieredCandidateList(shared_reasoning_candidates, shared_reasoning_candidates)
+reasoning_model = TieredModelProxy(
+    shared_reasoning_model,
+    shared_reasoning_model,
+    label="reasoning_model",
 )
-gemini_lite = gemini_primary
-
-reasoning_model_candidates = [gemini_primary] + openrouter_ranked_stack
-reasoning_model = gemini_primary.with_fallbacks(openrouter_ranked_stack)
 
 # 3. High-Quality Design & Blueprint Stack (planner, synthesize, visual_refiner)
-# Runs directly on the ranked OpenRouter stack (DeepSeek V4.1 Flash primary -> GLM-5.3 Flash -> GPT-6 Luna).
-design_model_candidates = list(openrouter_ranked_stack)
-design_model = or_deepseek_flash.with_fallbacks([or_glm_flash, or_gpt_luna])
+shared_design_candidates = list(openrouter_ranked_stack)
+shared_design_model = or_deepseek_flash.with_fallbacks([or_glm_flash, or_gpt_luna])
 
-# 4. Primary Codegen Stack (generate_code) — NO Gemini Direct in codegen
+design_model_candidates = TieredCandidateList(shared_design_candidates, shared_design_candidates)
+design_model = TieredModelProxy(
+    shared_design_model,
+    shared_design_model,
+    label="design_model",
+)
+
+# 4. Primary Codegen Stack (generate_code) — unified flagship OpenRouter stack + optional PRO_CODER_MODEL override
 coder_override = (getattr(settings, "coder_model", None) or os.getenv("CODER_MODEL") or "").strip()
 if coder_override:
     try:
-        frontier_coder_primary = build_chat_model(
+        base_coder_primary = build_chat_model(
             coder_override,
             timeout=90,
             max_retries=0,
             max_tokens=32768,
         )
         primary_slug = coder_override.replace("openrouter/", "").strip().lower()
-        coder_fallback_models = [
+        base_coder_fallbacks = [
             m for m in openrouter_ranked_stack
             if (getattr(m, "model_name", "") or "").strip().lower() != primary_slug
         ]
-        coder_model = frontier_coder_primary.with_fallbacks(coder_fallback_models)
-        print(f"[models] Primary codegen model active: {coder_override} (fallbacks: {[m.model_name for m in coder_fallback_models]})")
     except Exception as e:
         print(f"[models] Failed to load custom coder {coder_override}: {e}. Using ranked OpenRouter stack.")
-        frontier_coder_primary = or_deepseek_flash
-        coder_fallback_models = [or_glm_flash, or_gpt_luna]
-        coder_model = frontier_coder_primary.with_fallbacks(coder_fallback_models)
+        base_coder_primary = or_deepseek_flash
+        base_coder_fallbacks = [or_glm_flash, or_gpt_luna]
 else:
-    frontier_coder_primary = or_deepseek_flash
-    coder_fallback_models = [or_glm_flash, or_gpt_luna]
-    coder_model = frontier_coder_primary.with_fallbacks(coder_fallback_models)
+    base_coder_primary = or_deepseek_flash
+    base_coder_fallbacks = [or_glm_flash, or_gpt_luna]
 
-coder_model_candidates = [frontier_coder_primary, *coder_fallback_models]
+standard_coder_candidates = [base_coder_primary, *base_coder_fallbacks]
+standard_coder_model = base_coder_primary.with_fallbacks(base_coder_fallbacks)
+
+pro_coder_override = (getattr(settings, "pro_coder_model", None) or os.getenv("PRO_CODER_MODEL") or "").strip()
+if pro_coder_override:
+    try:
+        pro_coder_primary = build_chat_model(
+            pro_coder_override,
+            timeout=90,
+            max_retries=0,
+            max_tokens=32768,
+        )
+        pro_slug = pro_coder_override.replace("openrouter/", "").strip().lower()
+        pro_coder_fallbacks = [
+            m for m in standard_coder_candidates
+            if (getattr(m, "model_name", "") or "").strip().lower() != pro_slug
+        ]
+        pro_coder_candidates = [pro_coder_primary, *pro_coder_fallbacks]
+        pro_coder_model = pro_coder_primary.with_fallbacks(pro_coder_fallbacks)
+    except Exception as e:
+        print(f"[models] Failed to load PRO_CODER_MODEL {pro_coder_override}: {e}. Sharing standard flagship stack.")
+        pro_coder_candidates = list(standard_coder_candidates)
+        pro_coder_model = standard_coder_model
+else:
+    pro_coder_candidates = list(standard_coder_candidates)
+    pro_coder_model = standard_coder_model
+
+print(
+    f"[models] Unified Flagship Stack Ready | Standard (3-build Beta): {getattr(base_coder_primary, 'model_name', 'deepseek-v4.1-flash')} "
+    f"| Pro (Unlimited): {getattr(pro_coder_candidates[0], 'model_name', 'deepseek-v4.1-flash')}"
+)
+
+coder_model_candidates = TieredCandidateList(standard_coder_candidates, pro_coder_candidates)
+coder_model = TieredModelProxy(
+    standard_coder_model,
+    pro_coder_model,
+    label="coder_model",
+)
+
+svg_craft_model_candidates = TieredCandidateList(pro_svg_craft_candidates, pro_svg_craft_candidates)
 
 # 5. Vision Review & Multimodal Planning/Synthesis (visual_critic, multimodal planner/synthesize/router)
-# Keeps native-vision GLM-5.3 Flash -> GPT-6 Luna first for screenshot analysis.
 critic_override = getattr(settings, "critic_model", None) or os.getenv("CRITIC_MODEL")
 if critic_override:
     try:
         custom_critic = build_chat_model(critic_override, timeout=90, max_retries=0, max_tokens=4096)
-        critic_vision_model = custom_critic.with_fallbacks(openrouter_vision_stack)
+        shared_critic_vision_model = custom_critic.with_fallbacks(openrouter_vision_stack)
         print(f"[models] Custom critic vision model active: {critic_override}")
     except Exception as e:
         print(f"[models] Failed to load custom critic {critic_override}: {e}. Using vision OpenRouter stack.")
-        critic_vision_model = or_glm_flash.with_fallbacks([or_gpt_luna, or_deepseek_flash])
+        shared_critic_vision_model = or_glm_flash.with_fallbacks([or_gpt_luna, or_deepseek_flash])
 else:
-    critic_vision_model = or_glm_flash.with_fallbacks([or_gpt_luna, or_deepseek_flash])
+    shared_critic_vision_model = or_glm_flash.with_fallbacks([or_gpt_luna, or_deepseek_flash])
+
+critic_vision_model = TieredModelProxy(
+    shared_critic_vision_model,
+    shared_critic_vision_model,
+    label="critic_vision_model",
+)
 
 # 6. Parallel Specialist Workers (Product / Research / Design)
-# Free Gemini Lite first, instant failover to DeepSeek V4.1 Flash -> GPT-6 Luna on 503/429.
-worker_model = gemini_lite.with_fallbacks([or_deepseek_flash, or_gpt_luna])
+worker_model = free_nemotron_lightning.with_fallbacks([or_deepseek_flash, or_gpt_luna])
 
 from openai import AsyncOpenAI
 from groq import AsyncGroq
@@ -298,14 +492,28 @@ embedding_model = GoogleGenerativeAIEmbeddings(
     output_dimensionality=768
 )
 
-# 4. Audio Transcription Models (OpenAI Whisper with Groq Fallback)
+# 7. Audio Transcription Models (Free tier: Groq Whisper ONLY; Pro tier: OpenAI Whisper with Groq fallback)
 openai_client = AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value())
 groq_client = AsyncGroq(api_key=settings.groq_api_key.get_secret_value())
 
-async def transcribe_audio_whisper(filename: str, audio_bytes: bytes, content_type: str = "audio/webm") -> str:
+async def transcribe_audio_whisper(
+    filename: str,
+    audio_bytes: bytes,
+    content_type: str = "audio/webm",
+    use_pro: bool = False,
+) -> str:
     """
-    Transcribes audio using OpenAI Whisper (whisper-1), with fallback to Groq Whisper (whisper-large-v3).
+    Transcribes uploaded audio:
+    - Standard/Free users: uses free Groq Whisper (whisper-large-v3) directly ($0 cost).
+    - Pro users: uses OpenAI Whisper (whisper-1) with Groq fallback.
     """
+    if not use_pro:
+        transcription = await groq_client.audio.transcriptions.create(
+            model="whisper-large-v3",
+            file=(filename, audio_bytes),
+        )
+        return transcription.text.strip()
+
     try:
         transcription = await openai_client.audio.transcriptions.create(
             model="whisper-1",

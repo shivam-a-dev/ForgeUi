@@ -1,10 +1,10 @@
 import { useGenerationStore } from '../store/generationStore';
 import { useProjectStore } from '../store/projectStore';
+import { useModelTierStore } from '../store/modelTierStore';
 import { getAuthToken } from '../lib/apiClient';
+import { API_BASE } from '../lib/apiConfig';
 import { stopGeneration } from '../lib/api';
 import { ChatTurn } from '../lib/types';
-
-const API_BASE = "http://localhost:8000/api/v1";
 
 class StreamService {
   private activeStreams: Map<string, AbortController> = new Map();
@@ -85,6 +85,7 @@ class StreamService {
           user_request: userRequest,
           attached_files: attachedFiles,
           mode,
+          model_tier: useModelTierStore.getState().modelTier,
           turn_id: currentTurnId,
         }),
       });
@@ -95,17 +96,27 @@ class StreamService {
       }
 
       if (response.status === 403) {
-        useGenerationStore.getState().failRun(
-          projectId,
-          "You do not have permission to access this project."
-        );
+        let errorMessage = "You do not have permission to access this project.";
+        try {
+          const errBody = await response.json();
+          const detail = typeof errBody?.detail === 'string' ? errBody.detail : '';
+          if (detail.includes('BETA_QUOTA_REACHED')) {
+            errorMessage = detail.replace(/^BETA_QUOTA_REACHED:\s*/i, '').trim();
+            useModelTierStore.getState().setRequestModalOpen(true);
+          } else if (detail) {
+            errorMessage = detail;
+          }
+        } catch {
+          // Keep default permission message
+        }
+        useGenerationStore.getState().failRun(projectId, errorMessage);
         return;
       }
 
       if (response.status === 429) {
         useGenerationStore.getState().failRun(
           projectId,
-          "Gemini rate limit reached: Google Free Tier requests are temporarily throttled. Please wait 30–60 seconds before retrying."
+          "Model rate limit reached: upstream requests are temporarily throttled. Please wait 30–60 seconds before retrying."
         );
         return;
       }
@@ -256,6 +267,7 @@ class StreamService {
           answer,
           category,
           payload,
+          model_tier: useModelTierStore.getState().modelTier,
         }),
       });
 
@@ -265,17 +277,27 @@ class StreamService {
       }
 
       if (response.status === 403) {
-        useGenerationStore.getState().failRun(
-          projectId,
-          'You do not have permission to access this project.'
-        );
+        let errorMessage = 'You do not have permission to access this project.';
+        try {
+          const errBody = await response.json();
+          const detail = typeof errBody?.detail === 'string' ? errBody.detail : '';
+          if (detail.includes('BETA_QUOTA_REACHED')) {
+            errorMessage = detail.replace(/^BETA_QUOTA_REACHED:\s*/i, '').trim();
+            useModelTierStore.getState().setRequestModalOpen(true);
+          } else if (detail) {
+            errorMessage = detail;
+          }
+        } catch {
+          // Keep default permission message
+        }
+        useGenerationStore.getState().failRun(projectId, errorMessage);
         return;
       }
 
       if (response.status === 429) {
         useGenerationStore.getState().failRun(
           projectId,
-          'Gemini rate limit reached: Google Free Tier requests are temporarily throttled. Please wait 30–60 seconds before retrying.'
+          'Model rate limit reached: upstream requests are temporarily throttled. Please wait 30–60 seconds before retrying.'
         );
         return;
       }

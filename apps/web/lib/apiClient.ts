@@ -1,8 +1,5 @@
 import { createSupabaseBrowserClient } from './supabase/client'
-
-
-// lib/apiClient.ts
-const API_BASE = "http://localhost:8000/api/v1";
+import { API_BASE } from './apiConfig'
 
 
 // In a real app, this would come from Supabase Auth (e.g., supabase.auth.getSession())

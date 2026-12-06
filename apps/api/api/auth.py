@@ -38,6 +38,25 @@ class AuthenticatedUser:
     email: str
     role: Literal["admin", "user"]
     is_admin: bool
+    pro_access: bool = False
+    full_name: str | None = None
+    builds_used: int = 0
+    build_limit: int = 3
+
+    @property
+    def is_unlimited(self) -> bool:
+        return bool(self.pro_access or self.is_admin)
+
+    @property
+    def builds_remaining(self) -> int | None:
+        if self.is_unlimited:
+            return None
+        return max(0, self.build_limit - self.builds_used)
+
+
+def invalidate_auth_cache() -> None:
+    """Clears the short-lived token cache (e.g. immediately after admin approves/revokes Pro access)."""
+    _TOKEN_CACHE.clear()
 
 
 def _extract_jwt_exp(token: str) -> float | None:
@@ -73,28 +92,51 @@ def _verify_token_sync(token: str) -> AuthenticatedUser:
 
     user_id = str(user_obj.id)
     email = (getattr(user_obj, "email", None) or "").strip().lower()
+    user_meta = getattr(user_obj, "user_metadata", None) or {}
+    full_name = (
+        user_meta.get("full_name")
+        or user_meta.get("name")
+        or user_meta.get("user_name")
+        or (email.split("@")[0] if email else None)
+    )
     is_admin = email in settings.admin_email_set
+    pro_access = is_admin
+    builds_used = 0
+    build_limit = 3
 
-    # Also check public.profiles role so DB-promoted admins are honored automatically
-    if not is_admin:
-        try:
-            prof = (
-                _supabase.table("profiles")
-                .select("role")
-                .eq("id", user_id)
-                .limit(1)
-                .execute()
-            )
-            if prof.data and prof.data[0].get("role") == "admin":
+    # Load role, pro_access, & Beta build quota from public.profiles
+    try:
+        prof = (
+            _supabase.table("profiles")
+            .select("role, pro_access, full_name, builds_used, build_limit")
+            .eq("id", user_id)
+            .limit(1)
+            .execute()
+        )
+        if prof.data:
+            row = prof.data[0]
+            if row.get("role") == "admin":
                 is_admin = True
-        except Exception:
-            pass
+            if is_admin or bool(row.get("pro_access")):
+                pro_access = True
+            if row.get("full_name"):
+                full_name = row["full_name"]
+            if row.get("builds_used") is not None:
+                builds_used = int(row["builds_used"])
+            if row.get("build_limit") is not None:
+                build_limit = int(row["build_limit"])
+    except Exception:
+        pass
 
     return AuthenticatedUser(
         id=user_id,
         email=email,
         role="admin" if is_admin else "user",
         is_admin=is_admin,
+        pro_access=pro_access,
+        full_name=full_name,
+        builds_used=builds_used,
+        build_limit=build_limit,
     )
 
 

@@ -1,0 +1,30 @@
+# Python virtualenvs & bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Local secrets (inject via Railway Variables instead)
+.env
+.env.*
+!.env.example
+
+# macOS host node_modules & lockfile (Linux native rollup/esbuild installed fresh in image)
+vite_template/node_modules/
+vite_template/package-lock.json
+vite_template/dist/
+
+# Ephemeral build outputs & local databases
+vite_bundles/
+output/
+uploads/
+workspace/
+*.db
+*.sqlite*
+*.log
+
+# OS / IDE metadata & local tests
+.DS_Store
+.git/
+test_tools.py

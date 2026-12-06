@@ -231,6 +231,7 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
     if (prevIsGenerating.current && !isGenerating && projectId) {
       queryClient.invalidateQueries({ queryKey: ['project-history', projectId] });
       queryClient.invalidateQueries({ queryKey: ['projects'] });
+      queryClient.invalidateQueries({ queryKey: ['auth-profile'] });
     }
     prevIsGenerating.current = isGenerating;
   }, [isGenerating, projectId, queryClient]);

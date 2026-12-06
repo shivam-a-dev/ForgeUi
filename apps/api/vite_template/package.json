@@ -8,7 +8,6 @@
   },
   "dependencies": {
     "@tanstack/react-table": "^8.20.5",
-    "any": "^1.0.0",
     "canvas-confetti": "^1.9.3",
     "clsx": "^2.1.1",
     "date-fns": "^3.6.0",

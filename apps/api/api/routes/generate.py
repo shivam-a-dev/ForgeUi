@@ -36,7 +36,20 @@ async def generate_ui(
     Execution continues in the background independently of the HTTP connection.
     """
     await assert_project_access(payload.project_id, current_user)
-    print(f"[generate_ui] user={current_user.email} project={payload.project_id} mode={payload.mode} request={payload.user_request[:60]}")
+    requested_tier = payload.model_tier or "free"
+    if requested_tier == "pro" and not current_user.pro_access:
+        raise HTTPException(
+            status_code=403,
+            detail="Pro access is locked for this account. Request Pro access to unlock unlimited builds.",
+        )
+
+    if not current_user.is_unlimited and current_user.builds_used >= current_user.build_limit:
+        raise HTTPException(
+            status_code=403,
+            detail=f"BETA_QUOTA_REACHED: You have used all {current_user.build_limit} Beta builds. Request Pro access to unlock unlimited builds.",
+        )
+
+    print(f"[generate_ui] user={current_user.email} tier={requested_tier} builds={current_user.builds_used}/{current_user.build_limit if not current_user.is_unlimited else 'inf'} project={payload.project_id} mode={payload.mode} request={payload.user_request[:60]}")
     user_prompt = payload.user_request
     image_extensions = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp')
     doc_files = [f for f in (payload.attached_files or []) if not f.lower().endswith(image_extensions)]
@@ -52,6 +65,9 @@ async def generate_ui(
         turn_id=payload.turn_id,
         preferred_theme=payload.preferred_theme,
         include_theme_toggle=payload.include_theme_toggle,
+        model_tier=requested_tier,
+        owner_user_id=current_user.id,
+        is_unlimited=current_user.is_unlimited,
     )
 
     return EventSourceResponse(run_manager.subscribe(payload.project_id))
@@ -140,7 +156,12 @@ async def transcribe_audio(
         filename = file.filename or "recording.webm"
         content_type = file.content_type or "audio/webm"
 
-        text = await transcribe_audio_whisper(filename, audio_bytes, content_type)
+        text = await transcribe_audio_whisper(
+            filename,
+            audio_bytes,
+            content_type,
+            use_pro=current_user.pro_access,
+        )
         return {"text": text}
 
     except HTTPException:
@@ -159,6 +180,7 @@ class ResumeRequest(BaseModel):
     category: str | None = None
     turn_id: str | None = None
     payload: dict | None = None
+    model_tier: str | None = None
 
 
 @router.post("/resume")
@@ -174,7 +196,12 @@ async def resume_generation(
     target_project_id = project_id or body.project_id
     await assert_project_access(target_project_id, current_user)
     answer_text = body.answer or body.prompt or ""
-    print(f"[resume_generation] Resuming user={current_user.email} project={target_project_id} action={body.action} answer={answer_text[:60]}")
+    effective_tier = None
+    if not current_user.pro_access:
+        effective_tier = "free"
+    elif body.model_tier in ("free", "pro"):
+        effective_tier = body.model_tier
+    print(f"[resume_generation] Resuming user={current_user.email} tier={effective_tier or 'existing'} project={target_project_id} action={body.action} answer={answer_text[:60]}")
 
     await run_manager.resume_run(
         project_id=target_project_id,
@@ -183,6 +210,9 @@ async def resume_generation(
         category=body.category or "",
         turn_id=body.turn_id,
         payload=body.payload or {},
+        model_tier=effective_tier,
+        owner_user_id=current_user.id,
+        is_unlimited=current_user.is_unlimited,
     )
 
     return EventSourceResponse(run_manager.subscribe(target_project_id))

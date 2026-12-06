@@ -3,10 +3,13 @@
 import * as React from 'react';
 import { useRouter } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { LogOut, Loader2 } from 'lucide-react';
+import { LogOut, Loader2, ShieldCheck } from 'lucide-react';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
 import { useProjectStore } from '@/store/projectStore';
 import { useGenerationStore } from '@/store/generationStore';
+import { useModelTierStore } from '@/store/modelTierStore';
+import { listAdminProRequests } from '@/lib/api';
+import { AdminProAccessModal } from '@/components/projects/AdminProAccessModal';
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -105,6 +108,7 @@ export function SidebarUserMenu() {
   const [isSigningOut, setIsSigningOut] = React.useState(false);
   const [avatarFailed, setAvatarFailed] = React.useState(false);
   const [open, setOpen] = React.useState(false);
+  const [adminModalOpen, setAdminModalOpen] = React.useState(false);
 
   const { data: user } = useQuery<AuthUserSummary | null>({
     queryKey: ['auth-user'],
@@ -123,6 +127,19 @@ export function SidebarUserMenu() {
     retry: false,
   });
 
+  const { data: adminRequests = [] } = useQuery({
+    queryKey: ['admin-pro-requests'],
+    queryFn: listAdminProRequests,
+    enabled: Boolean(user?.isAdmin),
+    staleTime: 30 * 1000,
+    retry: false,
+  });
+
+  const pendingRequestCount = React.useMemo(
+    () => adminRequests.filter((r) => r.status === 'pending').length,
+    [adminRequests]
+  );
+
   // Reset image error state if the user changes
   React.useEffect(() => {
     setAvatarFailed(false);
@@ -137,6 +154,7 @@ export function SidebarUserMenu() {
       queryClient.clear();
       useProjectStore.setState({ projects: [] });
       useGenerationStore.setState({ runs: {} });
+      useModelTierStore.setState({ modelTier: 'free' });
       setOpen(false);
       router.replace('/login');
       router.refresh();
@@ -203,6 +221,31 @@ export function SidebarUserMenu() {
 
           <DropdownMenuSeparator className="my-1 -mx-1.5 bg-white/[0.08]" />
 
+          {/* Admin-Only Pro Access Requests Manager */}
+          {user?.isAdmin && (
+            <>
+              <DropdownMenuItem
+                onClick={(e) => {
+                  e.preventDefault();
+                  setOpen(false);
+                  setAdminModalOpen(true);
+                }}
+                className="flex items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium cursor-pointer transition-colors text-neutral-200 focus:bg-white/[0.07] focus:text-white"
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <ShieldCheck className="size-4 text-cyan-400 shrink-0" />
+                  <span className="truncate">Pro Access</span>
+                </span>
+                {pendingRequestCount > 0 && (
+                  <span className="shrink-0 rounded-full bg-amber-500/20 border border-amber-400/35 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-amber-300 leading-none">
+                    {pendingRequestCount}
+                  </span>
+                )}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator className="my-1 -mx-1.5 bg-white/[0.08]" />
+            </>
+          )}
+
           {/* Sign Out Action */}
           <DropdownMenuItem
             disabled={isSigningOut}
@@ -224,6 +267,13 @@ export function SidebarUserMenu() {
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+
+      {user?.isAdmin && (
+        <AdminProAccessModal
+          open={adminModalOpen}
+          onOpenChange={setAdminModalOpen}
+        />
+      )}
     </div>
   );
 }

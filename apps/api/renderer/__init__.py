@@ -125,7 +125,7 @@ def _render_via_frontend(
     print(f"[renderer] Navigating Playwright to frontend preview: {preview_url} (deps: {list(dependencies.keys())})")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"])
         page = browser.new_page(viewport={"width": 1280, "height": 800})
         agent = BrowserAgent(page, output_dir="output")
         evidence = agent.run_full_audit(preview_url)
@@ -147,7 +147,7 @@ def _render_via_local_sandbox(
 
     with SandboxServer(html) as server:
         with sync_playwright() as p:
-            browser = p.chromium.launch()
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"])
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             agent = BrowserAgent(page, output_dir="output")
             evidence = agent.run_full_audit(server.url)

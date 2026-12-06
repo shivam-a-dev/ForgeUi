@@ -3,8 +3,10 @@
 
 import { useState, useRef, useEffect } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { Paperclip, Mic, ArrowUp, Square, ChevronDown, Loader2 } from 'lucide-react';
+import { Paperclip, Mic, ArrowUp, Square, ChevronDown, Loader2, Lock, Sparkles } from 'lucide-react';
 import { getUploadUrl, triggerIngestion } from '@/lib/api';
+import { useAuthProfile } from '@/hooks/useAuthProfile';
+import { useModelTierStore } from '@/store/modelTierStore';
 import { useImagePaste } from '@/hooks/useImagePaste';
 import { useVoiceRecorder } from '@/hooks/useVoiceRecorder';
 import { useTypewriterPlaceholder } from '@/hooks/useTypewriterPlaceholder';
@@ -16,6 +18,7 @@ import { CommonDropdown } from '@/components/ui/common-dropdown';
 import { ImagePreviewModal } from '@/components/ui/image-preview-modal';
 import { ChatIconButton } from '@/components/chat/ChatIconButton';
 import { ChatAttachments } from '@/components/chat/ChatAttachments';
+import { ModelTierSelector } from '@/components/chat/ModelTierSelector';
 import { cn } from 'cn';
 
 interface ChatInputProps {
@@ -64,6 +67,8 @@ export default function ChatInput({
   const [enlargedImage, setEnlargedImage] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const { quotaExhausted, buildLimit, accessRequestStatus } = useAuthProfile();
+  const setRequestModalOpen = useModelTierStore((s) => s.setRequestModalOpen);
 
   const uploadFileMutation = useMutation({
     mutationFn: async (file: File) => {
@@ -154,6 +159,10 @@ export default function ChatInput({
 
   const handleSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (quotaExhausted) {
+      setRequestModalOpen(true);
+      return;
+    }
     const trimmed = prompt.trim();
     if (!trimmed || disabled || isUploading || isUploadingImage) return;
 
@@ -173,6 +182,24 @@ export default function ChatInput({
 
   return (
     <div className={cn("relative p-4 shrink-0", className)}>
+      {quotaExhausted && !isGenerating && (
+        <button
+          type="button"
+          onClick={() => setRequestModalOpen(true)}
+          className="mb-2.5 w-full flex items-center justify-between gap-3 rounded-xl border border-amber-400/30 bg-amber-500/10 hover:bg-amber-500/15 px-3.5 py-2 text-left transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Lock className="size-3.5 text-amber-300 shrink-0" />
+            <span className="text-xs text-amber-100 truncate">
+              You&apos;ve used all {buildLimit} Public Beta builds — unlock unlimited builds with Pro access.
+            </span>
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-lg bg-amber-400/20 border border-amber-300/30 px-2 py-0.5 text-[11px] font-medium text-amber-200 shrink-0">
+            <Sparkles className="size-3" />
+            {accessRequestStatus === 'pending' ? 'Requested' : 'Request Access'}
+          </span>
+        </button>
+      )}
       <form
         onSubmit={handleSubmit}
         className={cn(
@@ -278,6 +305,9 @@ export default function ChatInput({
               }
             />
 
+            {/* Model Tier Selector: Standard (Free) vs Pro (Locked / Request Access) */}
+            <ModelTierSelector disabled={disabled} />
+
             {/* Recording indicator */}
             {isRecording && (
               <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-red-500/10 border border-red-500/30 text-xs text-red-400 font-mono animate-pulse mr-1">
@@ -309,6 +339,15 @@ export default function ChatInput({
                 icon={<Square size={11} className="fill-red-400 text-red-400" />}
                 className="bg-red-500/15 border-red-500/35 hover:bg-red-500/25 hover:border-red-500/50 shadow-[0_0_10px_rgba(239,68,68,0.25)] text-red-400 active:scale-95"
                 aria-label="Stop generating"
+              />
+            ) : quotaExhausted ? (
+              <ChatIconButton
+                type="button"
+                onClick={() => setRequestModalOpen(true)}
+                tooltip="Request Pro access to unlock unlimited builds"
+                icon={<Lock size={13} className="text-amber-300" />}
+                className="bg-amber-500/15 border-amber-400/40 hover:bg-amber-500/25 text-amber-200 shadow-[0_0_10px_rgba(245,158,11,0.2)]"
+                aria-label="Request Pro access"
               />
             ) : (
               <ChatIconButton

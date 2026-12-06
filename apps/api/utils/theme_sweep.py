@@ -310,10 +310,13 @@ REQUIREMENTS FOR THE UPDATED `src/index.css`:
         f"Theme Step 2/2: Updating {len(flagged_paths)} file(s) across {len(batches)} parallel batch(es)...",
     )
 
+    import contextvars
+
     max_workers = min(3, len(batches))
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
             executor.submit(
+                contextvars.copy_context().run,
                 _restyle_batch,
                 batch,
                 existing_files,

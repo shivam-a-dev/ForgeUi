@@ -14,9 +14,7 @@ declare global {
   }
 }
 
-const API_ORIGIN = (
-  process.env.NEXT_PUBLIC_API_ORIGIN || 'http://localhost:8000'
-).replace(/\/$/, '');
+import { API_ORIGIN } from '@/lib/apiConfig';
 
 interface SandpackPreviewProps {
   projectId?: string;

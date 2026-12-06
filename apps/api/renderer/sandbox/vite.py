@@ -90,7 +90,7 @@ class ViteSandboxProvider(SandboxProvider):
             raise RuntimeError("ViteSandboxProvider must be started before running visual audit.")
 
         with sync_playwright() as p:
-            browser = p.chromium.launch()
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"])
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             agent = BrowserAgent(page, output_dir=self.output_dir, project_id=self.project_id)
 

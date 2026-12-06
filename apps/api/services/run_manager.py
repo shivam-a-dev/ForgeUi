@@ -11,7 +11,7 @@ import traceback
 from dataclasses import dataclass, field
 from typing import AsyncGenerator
 from config import get_settings
-from models import fast_model
+from models import fast_model, set_model_tier, reset_model_tier
 from schemas import ProjectContext
 from supabase import create_client
 from langgraph.types import Command
@@ -88,6 +88,10 @@ def _compress_image_for_vision(img_bytes: bytes, mime_type: str, max_dim: int = 
 class ActiveRun:
     project_id: str
     user_request: str
+    model_tier: str = "free"
+    owner_user_id: str | None = None
+    is_unlimited: bool = False
+    quota_charged: bool = False
     thread_id: str | None = None
     turn_id: str | None = None
     task: asyncio.Task | None = None
@@ -190,6 +194,32 @@ class RunManager:
             "error": run.error_msg,
         }
 
+    async def _record_successful_build_if_applicable(self, run: ActiveRun, is_blocked: bool = False) -> None:
+        """
+        Increments `profiles.builds_used` by 1 ONLY for non-unlimited Standard accounts
+        when a run finishes cleanly with generated UI and zero compile/render error.
+        Failed runs, stopped runs, guardrail blocks, and Undo/Restore never consume a credit.
+        """
+        if (
+            not run.owner_user_id
+            or run.is_unlimited
+            or run.quota_charged
+            or is_blocked
+            or run.final_render_error
+            or not (run.final_generated_files or run.final_react_code)
+        ):
+            return
+        try:
+            await asyncio.to_thread(
+                lambda: supabase.rpc("increment_builds_used", {"p_user_id": run.owner_user_id}).execute()
+            )
+            run.quota_charged = True
+            from api.auth import invalidate_auth_cache
+            invalidate_auth_cache()
+            print(f"[RunManager] Recorded 1 successful Beta build for user {run.owner_user_id}")
+        except Exception as quota_err:
+            print(f"[RunManager] Warning incrementing builds_used for {run.owner_user_id}: {quota_err}")
+
     async def start_run(
         self,
         project_id: str,
@@ -200,6 +230,9 @@ class RunManager:
         turn_id: str | None = None,
         preferred_theme: str | None = None,
         include_theme_toggle: bool | None = None,
+        model_tier: str = "free",
+        owner_user_id: str | None = None,
+        is_unlimited: bool = False,
     ) -> ActiveRun:
         async with self._lock:
             # If an existing run is still active, return it so late subscribers attach to it
@@ -209,9 +242,13 @@ class RunManager:
                 return existing_run
 
             thread_id = f"thread-{project_id}-{uuid.uuid4().hex[:8]}"
+            normalized_tier = "pro" if model_tier == "pro" else "free"
             run = ActiveRun(
                 project_id=project_id,
                 user_request=user_request,
+                model_tier=normalized_tier,
+                owner_user_id=owner_user_id,
+                is_unlimited=is_unlimited,
                 thread_id=thread_id,
                 turn_id=turn_id,
                 status="working",
@@ -683,10 +720,11 @@ class RunManager:
         completed_steps: list[dict] = []
         is_blocked = False
         blocked_reason = None
+        tier_token = set_model_tier(run.model_tier)
 
         try:
             run_uid = uuid.uuid4().hex[:8]
-            print(f"[RunManager] >>> Starting execution pipeline for project {project_id} (run={run_uid}, mode={mode})")
+            print(f"[RunManager] >>> Starting execution pipeline for project {project_id} (run={run_uid}, mode={mode}, tier={run.model_tier})")
 
             # If retrying after a failure, clean up the previous failed turn records to avoid duplicates
             try:
@@ -1049,6 +1087,7 @@ class RunManager:
                 except Exception:
                     pass
             await self._sync_title_from_blueprint(run)
+            await self._record_successful_build_if_applicable(run, is_blocked=is_blocked)
 
             run.status = "completed"
             run.completed_at = time.time()
@@ -1152,6 +1191,7 @@ class RunManager:
             })
             self._broadcast(run, {"event": "error", "data": json.dumps({"message": display_error, "is_rate_limit": is_rate_limit})})
         finally:
+            reset_model_tier(tier_token)
             if os.path.exists("output"):
                 try:
                     shutil.rmtree("output", ignore_errors=True)
@@ -1167,6 +1207,9 @@ class RunManager:
         category: str = "",
         turn_id: str | None = None,
         payload: dict | None = None,
+        model_tier: str | None = None,
+        owner_user_id: str | None = None,
+        is_unlimited: bool | None = None,
     ) -> ActiveRun:
         """
         Resumes an interrupted generation run with the user's clarification answer.
@@ -1177,9 +1220,19 @@ class RunManager:
                 run = ActiveRun(
                     project_id=project_id,
                     user_request=answer,
+                    model_tier="pro" if model_tier == "pro" else "free",
+                    owner_user_id=owner_user_id,
+                    is_unlimited=bool(is_unlimited),
                     status="working",
                 )
                 self._runs[project_id] = run
+            else:
+                if model_tier in ("free", "pro"):
+                    run.model_tier = model_tier
+                if owner_user_id:
+                    run.owner_user_id = owner_user_id
+                if is_unlimited is not None:
+                    run.is_unlimited = is_unlimited
 
             run.status = "working"
             run.clarification = None
@@ -1276,6 +1329,7 @@ class RunManager:
     ):
         project_id = run.project_id
         completed_steps: list[dict] = []
+        tier_token = set_model_tier(run.model_tier)
 
         try:
             thread_id = run.thread_id or f"thread-{project_id}"
@@ -1332,6 +1386,7 @@ class RunManager:
                 print(f"[RunManager] Failed to persist assistant message after resume: {e}")
 
             await self._sync_title_from_blueprint(run)
+            await self._record_successful_build_if_applicable(run, is_blocked=False)
 
             run.status = "completed"
             run.completed_at = time.time()
@@ -1373,6 +1428,8 @@ class RunManager:
                 }).execute()
             except Exception as db_err:
                 print(f"[RunManager] Failed to record resume error to DB: {db_err}")
+        finally:
+            reset_model_tier(tier_token)
 
     async def subscribe(self, project_id: str) -> AsyncGenerator[dict, None]:
         """
