@@ -157,6 +157,7 @@ def run_qa_agent(
     blueprint: dict | None = None,
     repair_instructions: str = "",
     is_revision: bool = False,
+    motion_ir: dict | None = None,
 ) -> dict:
     """
     Execute Layer 2 full-route deterministic Playwright audit under live CDP screencast.
@@ -170,6 +171,7 @@ def run_qa_agent(
             blueprint=blueprint,
             repair_instructions=repair_instructions,
             is_revision=is_revision,
+            motion_ir=motion_ir,
         )
     finally:
         agent.stop_screencast()
@@ -182,6 +184,7 @@ def _execute_full_route_audit(
     blueprint: dict | None = None,
     repair_instructions: str = "",
     is_revision: bool = False,
+    motion_ir: dict | None = None,
 ) -> dict:
     started_at = time.time()
     dom_reports: list[dict] = []
@@ -467,25 +470,117 @@ def _execute_full_route_audit(
         if visited_views:
             _return_to_initial_view(agent, initial_hash, home_link)
 
-    # 4. Mid-scroll check (45%) when vertically scrollable
+    # 4. Multi-Depth Scroll Choreography & Visibility Audit when vertically scrollable
     if not scoped_follow_up or wants_scroll_check:
         try:
-            scroll_info = agent.scroll_page(percent=45, wait_ms=600)
-            if scroll_info.get("maxScroll", 0) >= 250 and scroll_info.get("scrollY", 0) > 50:
-                mid_shot = agent.screenshot("scroll_mid_page")
-                mid_contrast = agent.audit_pixel_contrast(mid_shot.get("b64", ""))
-                dom_reports.append({
-                    "state": "baseline_scroll_45pct",
-                    "scroll_audit": scroll_info,
-                    "contrast_audit": mid_contrast,
-                })
-                if mid_contrast.get("severe_count", 0) > 0:
+            probe_scroll = agent.scroll_page(percent=0, wait_ms=100)
+            max_scroll = int(probe_scroll.get("maxScroll", 0) or 0)
+            # Tall landing/showcase pages (>= 1200px scroll runway) get 3 keyframe depths;
+            # standard dashboard pages keep a single fast 45% check.
+            scroll_targets = (
+                [(25, "scroll_25pct"), (55, "scroll_55pct"), (85, "scroll_85pct")]
+                if max_scroll >= 1200
+                else [(45, "scroll_mid_page")]
+            )
+
+            if max_scroll >= 250:
+                stuck_total = 0
+                mid_overflow_depths: list[int] = []
+                for pct, shot_name in scroll_targets:
+                    scroll_info = agent.scroll_page(percent=pct, wait_ms=550)
+                    if scroll_info.get("scrollY", 0) <= 40:
+                        continue
+                    s_shot = agent.screenshot(shot_name)
+
+                    # Probe for stuck invisible (opacity: 0) sections & mid-scroll horizontal overflow
+                    scroll_dom_check: dict = {}
+                    try:
+                        scroll_dom_check = agent.get_target_frame().evaluate(
+                            """() => {
+                                const vh = window.innerHeight || 800;
+                                const vw = window.innerWidth || 1280;
+                                const docW = document.documentElement ? document.documentElement.scrollWidth : vw;
+                                const bodyW = document.body ? document.body.scrollWidth : vw;
+                                const horizOverflow = (docW > vw + 8) || (bodyW > vw + 8);
+                                let stickyActive = 0;
+                                let transformedActive = 0;
+                                const stuckInvisible = [];
+                                const els = document.querySelectorAll('section, main > div, h1, h2, h3, article');
+                                for (const el of els) {
+                                    const r = el.getBoundingClientRect();
+                                    const st = window.getComputedStyle(el);
+                                    if (st.display === 'none' || st.visibility === 'hidden') continue;
+                                    if (st.position === 'sticky' && r.height >= 120) stickyActive++;
+                                    if (st.transform && st.transform !== 'none') transformedActive++;
+                                    // Element squarely in middle of viewport yet stuck invisible (opacity < 0.15)
+                                    const inCenter = r.top >= 40 && r.top <= vh - 120 && r.height >= 28 && r.width >= 80;
+                                    const op = parseFloat(st.opacity || '1');
+                                    const txt = (el.innerText || '').trim();
+                                    if (inCenter && op < 0.15 && txt.length >= 12 && stuckInvisible.length < 4) {
+                                        stuckInvisible.push(`${el.tagName.toLowerCase()} "${txt.slice(0, 42)}" (opacity=${op.toFixed(2)})`);
+                                    }
+                                }
+                                return {
+                                    horizOverflow,
+                                    stickyActive,
+                                    transformedActive,
+                                    stuckInvisible,
+                                };
+                            }"""
+                        ) or {}
+                    except Exception:
+                        scroll_dom_check = {}
+
+                    entry: dict = {
+                        "state": f"baseline_scroll_{pct}pct",
+                        "scroll_audit": scroll_info,
+                        "scroll_choreography_audit": scroll_dom_check,
+                    }
+
+                    # Run pixel contrast audit on primary mid-scroll keyframe
+                    if shot_name in ("scroll_mid_page", "scroll_55pct"):
+                        mid_contrast = agent.audit_pixel_contrast(s_shot.get("b64", ""))
+                        entry["contrast_audit"] = mid_contrast
+                        if mid_contrast.get("severe_count", 0) > 0:
+                            qa_issues.append(
+                                f"Mid-scroll ({pct}%) WCAG contrast flagged {mid_contrast['severe_count']} low-contrast element(s)."
+                            )
+
+                    dom_reports.append(entry)
+
+                    if scroll_dom_check.get("horizOverflow"):
+                        mid_overflow_depths.append(pct)
+                    stuck_list = scroll_dom_check.get("stuckInvisible") or []
+                    if stuck_list:
+                        stuck_total += len(stuck_list)
+                        qa_issues.append(
+                            f"Scroll reveal stuck invisible at {pct}% scroll: {'; '.join(stuck_list[:2])}."
+                        )
+
+                if mid_overflow_depths:
                     qa_issues.append(
-                        f"Mid-scroll WCAG contrast flagged {mid_contrast['severe_count']} low-contrast element(s)."
+                        f"Horizontal page overflow detected during scroll at {mid_overflow_depths}% depth (check rotated/parallax elements and use overflow-x-clip)."
                     )
             agent.scroll_page(percent=0, wait_ms=250)
         except Exception as scroll_err:
             print(f"[QAAudit] Scroll audit note: {scroll_err}")
+
+    # 4.5. Deterministic Motion-Contract Verifier + Generated Scroll Filmstrip
+    motion_contract_report: dict | None = None
+    if not scoped_follow_up:
+        try:
+            from .motion_verifier import verify_motion_contract
+
+            motion_contract_report = verify_motion_contract(agent, motion_ir=motion_ir)
+            if motion_contract_report.get("active"):
+                dom_reports.append({
+                    "state": "motion_contract_audit",
+                    "motion_contract": motion_contract_report,
+                })
+                for m_issue in motion_contract_report.get("issues") or []:
+                    qa_issues.append(m_issue)
+        except Exception as mv_err:
+            print(f"[QAAudit] Motion-contract verifier note: {mv_err}")
 
     # 5. Mobile responsive check (375x812)
     if not scoped_follow_up:
@@ -535,6 +630,7 @@ def _execute_full_route_audit(
         "console_errors": agent.console_errors,
         "nav_links_found": len(nav_links),
         "dead_nav_clicks": dead_nav_clicks,
+        "motion_contract": motion_contract_report,
         "qa_summary": qa_summary,
         "qa_issues": qa_issues,
     }

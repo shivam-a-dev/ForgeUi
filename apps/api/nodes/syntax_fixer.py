@@ -393,6 +393,36 @@ def syntax_fixer_node(state: ForgeState) -> dict:
         if quick_build.get("error"):
             error_context = str(quick_build["error"])
 
+    # Step 1.5: Bounded Multi-File Compiler-in-the-Loop Repair Agent (tsc --noEmit + Vite + Dev-Mode Stack)
+    try:
+        from services.repair_agent import run_compiler_repair_loop
+
+        agent_res = run_compiler_repair_loop(
+            generated_files,
+            dependencies=deps,
+            runtime_error=error_context,
+            max_turns=4,
+            context_label="syntax_fixer",
+        )
+        if agent_res.get("files"):
+            generated_files = agent_res["files"]
+        if agent_res.get("ok") and (agent_res.get("modified_files") or not render_error):
+            print(
+                f"[syntax_fixer] Multi-File Repair Agent resolved all errors in {agent_res.get('turns_used')} turn(s) "
+                f"(modified={agent_res.get('modified_files')})!"
+            )
+            _sync_local_files(generated_files)
+            refreshed_audit = audit_static_codebase(generated_files, state.get("blueprint"))
+            return {
+                "generated_files": generated_files,
+                "react_code": generated_files.get("src/App.tsx") or state.get("react_code", ""),
+                "static_audit": refreshed_audit,
+                "render_error": None,
+                "status": "code_generated",
+            }
+    except Exception as agent_err:
+        print(f"[syntax_fixer] Multi-File Repair Agent note: {agent_err}. Falling back to single-file repair.")
+
     # Step 2: Identify ALL broken files (Vite error target + full AST parse scan)
     targets = _identify_broken_files(error_context, generated_files)
     patched_any = False

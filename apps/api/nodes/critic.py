@@ -62,14 +62,15 @@ def select_representative_screenshots(screenshots: list[dict], max_count: int = 
     # 2. Primary clicked navigation view (verifies List -> Detail flows & single navigation shell)
     add_if_found(lambda name, s: name.lower().startswith("nav_") or "after_click" in name.lower())
 
-    # 3. Mid-scroll capture (CRITICAL for verifying scroll-linked animations & below-the-fold sections)
-    add_if_found(lambda name, s: "scroll_mid" in name.lower() or "scroll" in name.lower())
+    # 3. Generated 6-frame scroll filmstrip (highest priority for scroll choreography) or mid-scroll capture
+    add_if_found(lambda name, s: name == "generated_scroll_filmstrip")
+    add_if_found(lambda name, s: any(k in name.lower() for k in ("scroll_55", "scroll_mid", "scroll_25")) or "scroll" in name.lower())
 
     # 4. Mobile baseline (CRITICAL: guaranteed mobile perspective)
     add_if_found(lambda name, s: "mobile" in name.lower() and "drawer" not in name.lower())
 
-    # 4. Mobile drawer / state transition / theme toggle / contract interaction
-    add_if_found(lambda name, s: "drawer" in name.lower() or "theme" in name.lower() or "contract" in name.lower() or "collapse" in name.lower())
+    # 5. Secondary scroll depth (e.g. scroll_85pct / scroll_25pct) or state transition
+    add_if_found(lambda name, s: "scroll_85" in name.lower() or "scroll_25" in name.lower() or "drawer" in name.lower() or "theme" in name.lower() or "contract" in name.lower() or "collapse" in name.lower())
 
     # 4. Fill remaining slots with navigation or interaction screenshots
     for s in screenshots:
@@ -643,6 +644,30 @@ def visual_critic_node(state: ForgeState) -> Command:
                     f"The user attached {len(attached_images)} bug report image(s). "
                     f"Verify that the defect shown in the user's attachment has been completely fixed in the Rendered Output.\n"
                 )
+
+            motion_contract = visual_evidence.get("motion_contract") if isinstance(visual_evidence, dict) else None
+            if isinstance(motion_contract, dict) and motion_contract.get("active"):
+                mc_passed = motion_contract.get("passed", True)
+                mc_issues = motion_contract.get("issues") or []
+                mc_verified = motion_contract.get("stages_verified") or []
+                stage_lines = [
+                    f"  - {s.get('pattern')}: animated={s.get('animated')} deltas={s.get('deltas')} overflow={s.get('horiz_overflow')} stuck={s.get('stuck_hidden')}"
+                    for s in mc_verified
+                ]
+                critic_text += (
+                    f"\n\n### DETERMINISTIC MOTION-CONTRACT VERIFICATION (Playwright 0%->50%->100% Stage Sweep):\n"
+                    f"- Smooth Scroll Mode: {motion_contract.get('smooth_scroll_mode')}\n"
+                    f"- Expected MotionIR Patterns: {motion_contract.get('expected_patterns')}\n"
+                    f"- Mounted Patterns: {motion_contract.get('mounted_patterns')}\n"
+                    f"- Missing Planned Patterns: {motion_contract.get('missing_patterns')}\n"
+                    f"- Stage Probe Results:\n" + ("\n".join(stage_lines) if stage_lines else "  (none mounted)") + "\n"
+                )
+                if not mc_passed and mc_issues:
+                    critic_text += (
+                        f"- BLOCKING MOTION DEFECTS:\n  "
+                        + "\n  ".join(mc_issues)
+                        + "\nIf planned MotionIR stages are missing or failed to animate, set `is_approved = False` and issue concrete `repair_tickets` instructing `visual_refiner` to import & compose the missing primitives from `@/lib/motion-primitives`!\n"
+                    )
 
             critic_text += f"\n\nScreenshots provided for critique ({len(prioritized_screenshots)} total):\n"
             for i, ss in enumerate(prioritized_screenshots, 1):

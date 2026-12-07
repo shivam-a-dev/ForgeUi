@@ -268,6 +268,10 @@ def build_vite_bundle(
 
         (tmp_path / "src").mkdir(exist_ok=True)
         shutil.copy2(VITE_TEMPLATE_DIR / "src" / "main.tsx", tmp_path / "src" / "main.tsx")
+        motion_prim_src = VITE_TEMPLATE_DIR / "src" / "lib" / "motion-primitives.tsx"
+        if motion_prim_src.exists():
+            (tmp_path / "src" / "lib").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(motion_prim_src, tmp_path / "src" / "lib" / "motion-primitives.tsx")
 
         for rel_path, fcode in norm_files.items():
             dest = tmp_path / rel_path
@@ -277,7 +281,7 @@ def build_vite_bundle(
         vite_bin = str(VITE_TEMPLATE_DIR / "node_modules" / ".bin" / "vite")
         try:
             proc = subprocess.run(
-                [vite_bin, "build", "--base", "./"],
+                [vite_bin, "build", "--mode", "development", "--base", "./"],
                 cwd=tmpdir,
                 capture_output=True,
                 text=True,

@@ -305,7 +305,7 @@ def router_node(state: ForgeState) -> Command:
             if analysis.contract:
                 analysis.contract.allowed_to_modify = all_ui_files
                 analysis.contract.preserve = [f for f in existing_files.keys() if f not in all_ui_files]
-        elif is_theme_req:
+        elif is_theme_req and scope_decision.scope != "scaffold":
             req_lower = req.lower()
             has_structural_or_feature_ask = bool(
                 analysis.request.architectural_change
@@ -417,7 +417,7 @@ def router_node(state: ForgeState) -> Command:
         content_inventory = None
         if restore_version and restore_mode == "content_into_current_design":
             content_inventory = extract_content_inventory(restore_files, existing_bp)
-        elif image_intent == "design_reference" or is_theme_req:
+        elif (image_intent == "design_reference" or is_theme_req) and scope_decision.scope != "scaffold":
             content_inventory = extract_content_inventory(existing_files, existing_bp)
 
         update_payload = {

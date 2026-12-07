@@ -42,6 +42,13 @@ class BrowserAgent:
 
     def _on_page_error(self, exc) -> None:
         text = str(exc)
+        stack = getattr(exc, "stack", None) or ""
+        if stack:
+            stack_lines = [ln.strip() for ln in str(stack).splitlines() if ln.strip()][:3]
+            if stack_lines:
+                joined = " | ".join(stack_lines)
+                if joined not in text:
+                    text = f"{text} ({joined[:260]})"
         self.page_errors.append(text)
         self.console_errors.append(f"[PageError] {text}")
 

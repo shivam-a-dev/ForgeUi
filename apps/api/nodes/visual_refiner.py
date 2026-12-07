@@ -19,10 +19,12 @@ from models import design_model_candidates
 from schemas import ForgeState, MultiFileArtifact, ProjectContext
 from services.ast_validator import (
     extract_data_contract_context,
+    heal_broken_external_image_urls,
     validate_and_autofix_vfs,
     validate_ts_syntax,
 )
 from services.content_inventory import format_inventory
+from services.image_service import format_asset_manifest_for_prompt
 from services.version_history import get_version
 from utils.file_block_parser import (
     SURGICAL_FILE_BLOCK_OUTPUT_INSTRUCTIONS,
@@ -283,6 +285,10 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
             f"{inventory_text}\n"
         )
 
+    refiner_assets_text = format_asset_manifest_for_prompt(state.get("generated_assets"))
+    if refiner_assets_text:
+        prompt += f"\n\n{refiner_assets_text}\n"
+
     # Provide original source from the previous version in history if any content was lost
     version_history = state.get("version_history") or []
     restore_version = state.get("restore_version")
@@ -412,6 +418,14 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
         for v_iss in vfs_issues:
             print(f"[visual_refiner] VFS Post-Refinement Heal: {v_iss}")
 
+        updated_files, img_fixes = heal_broken_external_image_urls(
+            updated_files,
+            verified_assets=state.get("generated_assets"),
+            logo_url=blueprint.get("logo_url") or state.get("logo_url"),
+        )
+        for img_fix in img_fixes:
+            print(f"[visual_refiner] Visual Asset Shield: {img_fix}")
+
         # Run Token Sanity Guard on src/index.css so visual refinement never introduces harsh borders or malformed RGB tokens
         if isinstance(updated_files.get("src/index.css"), str):
             from utils.theme_utils import validate_and_calibrate_theme_css
@@ -420,16 +434,25 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
                 updated_files["src/index.css"] = calibrated_css
                 print(f"[visual_refiner] Token Sanity Guard calibrated src/index.css: {css_fixes}")
 
-        # Transactional Vite Build Gate: NEVER allow visual refinement to regress a working build into a broken build
+        # Authoritative Transactional Compiler Gate (tsc --noEmit + dev-mode Vite) + 2-Turn Self-Healing
+        from services.repair_agent import run_compiler_repair_loop
         from services.vite_builder import build_vite_bundle
         deps = dict(state.get("generated_dependencies") or {})
-        post_build = build_vite_bundle(updated_files, deps)
-        if not post_build.get("ok"):
+        gate_res = run_compiler_repair_loop(
+            updated_files,
+            dependencies=deps,
+            max_turns=2,
+            context_label="visual_refiner",
+        )
+        if gate_res.get("ok"):
+            updated_files = gate_res["files"]
+        else:
             prev_build = build_vite_bundle(generated_files, deps)
             if prev_build.get("ok"):
+                err_preview = str((gate_res.get("gate") or {}).get("formatted_report") or "")[:200]
                 print(
-                    f"[visual_refiner] Transactional Vite gate REJECTED refiner patch "
-                    f"({str(post_build.get('error', ''))[:160]}). Preserving last working build."
+                    f"[visual_refiner] Transactional Compiler Gate REJECTED refiner patch "
+                    f"({err_preview}). Preserving last working build."
                 )
                 return {
                     "generated_files": generated_files,
@@ -437,6 +460,7 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
                     "render_error": None,
                     "status": "code_generated",
                 }
+            updated_files = gate_res.get("files") or updated_files
 
         from services.static_auditor import audit_static_codebase
         refreshed_static = audit_static_codebase(updated_files, blueprint)

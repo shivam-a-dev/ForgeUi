@@ -1218,6 +1218,27 @@ export function cn(...inputs: any[]) {
             repaired_files[fpath] = f"import {{ cn }} from '{rel_utils}';\n{code}"
             issues.append(f"Auto-imported missing `cn` helper in {fpath}")
 
+    # 3.65. Hydrate canonical pre-built motion-primitives runtime whenever referenced
+    uses_motion_prims = any(
+        isinstance(code, str) and "motion-primitives" in code
+        for code in repaired_files.values()
+    )
+    if uses_motion_prims:
+        _mp_template = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "vite_template",
+            "src",
+            "lib",
+            "motion-primitives.tsx",
+        )
+        if os.path.exists(_mp_template):
+            try:
+                with open(_mp_template, "r", encoding="utf-8") as _mpf:
+                    repaired_files["src/lib/motion-primitives.tsx"] = _mpf.read()
+                issues.append("Hydrated canonical src/lib/motion-primitives.tsx runtime")
+            except Exception:
+                pass
+
     # 3.7. Package-driven single-stack icon & dependency sanitizer (backed by vite_template/package.json)
     repaired_files, pkg_repairs = heal_disallowed_package_imports(repaired_files)
     if pkg_repairs:
@@ -1295,3 +1316,114 @@ export function cn(...inputs: any[]) {
                 print(f"[ast_validator] Surgical auto-heal error for {broken_path}: {patch_err}")
 
     return repaired_files, issues
+
+
+_UNVERIFIED_IMAGE_URL_RE = re.compile(
+    r"https?://(?:"
+    r"images\.unsplash\.com/[^\s\"'`<>)]+"
+    r"|source\.unsplash\.com/[^\s\"'`<>)]+"
+    r"|plus\.unsplash\.com/[^\s\"'`<>)]+"
+    r"|images\.pexels\.com/[^\s\"'`<>)]+"
+    r"|via\.placeholder\.com/[^\s\"'`<>)]+"
+    r"|placehold\.co/[^\s\"'`<>)]+"
+    r"|picsum\.photos/[^\s\"'`<>)]+"
+    r"|loremflickr\.com/[^\s\"'`<>)]+"
+    r"|i\.pravatar\.cc/[^\s\"'`<>)]+"
+    r"|api\.dicebear\.com/[^\s\"'`<>)]+"
+    r")",
+    re.IGNORECASE,
+)
+
+_AVATAR_CONTEXT_RE = re.compile(
+    r"\b(?:avatar|portrait|headshot|photoUrl|profilePic|authorImg|candidate|member|reviewer|testimonial|userImg|instructor|avatarUrl|rounded-full|w-8\s+h-8|w-9\s+h-9|w-10\s+h-10|w-12\s+h-12)\b",
+    re.IGNORECASE,
+)
+
+
+def heal_broken_external_image_urls(
+    files: dict[str, str],
+    verified_assets: list[dict] | None = None,
+    logo_url: str | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """
+    Deterministically replaces any hallucinated/unverified external stock or placeholder
+    image URLs (`unsplash.com`, `pexels.com`, `placeholder.com`, `pravatar.cc`, etc.)
+    with verified Supabase-hosted URLs from `generated_assets` so zero broken or blank
+    images ever reach the browser sandbox.
+    """
+    if not files or not verified_assets:
+        return files, []
+
+    avatar_urls = [
+        a["url"] for a in verified_assets
+        if isinstance(a, dict) and a.get("url") and a.get("role") == "avatar"
+    ]
+    visual_urls = [
+        a["url"] for a in verified_assets
+        if isinstance(a, dict) and a.get("url") and a.get("role") != "avatar"
+    ]
+    all_verified_urls = visual_urls + avatar_urls
+    if not all_verified_urls:
+        return files, []
+
+    if not avatar_urls:
+        avatar_urls = all_verified_urls
+    if not visual_urls:
+        visual_urls = all_verified_urls
+
+    verified_set = set(all_verified_urls)
+    if logo_url:
+        verified_set.add(logo_url)
+
+    healed = dict(files)
+    repairs: list[str] = []
+    avatar_idx = 0
+    visual_idx = 0
+    url_cache: dict[str, str] = {}
+
+    for fpath, code in list(healed.items()):
+        if not isinstance(code, str) or not fpath.endswith((".tsx", ".jsx", ".ts", ".js")):
+            continue
+        if not _UNVERIFIED_IMAGE_URL_RE.search(code):
+            continue
+
+        file_replacements = 0
+
+        def _replace(match: re.Match) -> str:
+            nonlocal avatar_idx, visual_idx, file_replacements
+            raw_url = match.group(0)
+            if raw_url in verified_set:
+                return raw_url
+            if raw_url in url_cache:
+                file_replacements += 1
+                return url_cache[raw_url]
+
+            start = max(0, match.start() - 140)
+            end = min(len(code), match.end() + 140)
+            window = code[start:end]
+            is_avatar_ctx = bool(
+                _AVATAR_CONTEXT_RE.search(window)
+                or "pravatar" in raw_url.lower()
+                or "dicebear" in raw_url.lower()
+                or "face" in raw_url.lower()
+                or "portrait" in raw_url.lower()
+            )
+            if is_avatar_ctx:
+                chosen = avatar_urls[avatar_idx % len(avatar_urls)]
+                avatar_idx += 1
+            else:
+                chosen = visual_urls[visual_idx % len(visual_urls)]
+                visual_idx += 1
+
+            url_cache[raw_url] = chosen
+            file_replacements += 1
+            return chosen
+
+        updated = _UNVERIFIED_IMAGE_URL_RE.sub(_replace, code)
+        if updated != code:
+            healed[fpath] = updated
+            repairs.append(
+                f"Replaced {file_replacements} unverified external image URL(s) in {fpath} with verified CDN assets"
+            )
+
+    return healed, repairs

@@ -166,6 +166,7 @@ def render_react_to_screenshot(
     repair_instructions: str = "",
     is_revision: bool = False,
     verification_contract: dict | None = None,
+    motion_ir: dict | None = None,
 ) -> dict:
     """
     Render React code, run a full visual audit with BrowserAgent,
@@ -200,7 +201,7 @@ def render_react_to_screenshot(
         with provider as sandbox:
             sandbox.write_files(files, generated_dependencies)
             sandbox.start()
-            evidence = sandbox.audit(
+            audit_kwargs = dict(
                 max_clicks=6,
                 user_request=user_request,
                 blueprint=blueprint,
@@ -208,6 +209,9 @@ def render_react_to_screenshot(
                 is_revision=is_revision,
                 verification_contract=verification_contract,
             )
+            if type(sandbox).__name__ == "ViteSandboxProvider":
+                audit_kwargs["motion_ir"] = motion_ir
+            evidence = sandbox.audit(**audit_kwargs)
     except Exception as sandbox_err:
         err_msg = str(sandbox_err)
         if "Vite compile error:" in err_msg:

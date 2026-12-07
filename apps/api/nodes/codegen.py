@@ -15,8 +15,9 @@ from langgraph.runtime import Runtime
 from models import coder_model_candidates, reasoning_model_candidates
 from prompts import CODEGEN_PROMPT, IMAGE_TO_CODE_PROMPT, SURGICAL_CODEGEN_PROMPT
 from schemas import FileEntry, ForgeState, MultiFileArtifact, ProjectContext
-from services.ast_validator import extract_data_contract_context
+from services.ast_validator import extract_data_contract_context, heal_broken_external_image_urls
 from services.content_inventory import format_inventory
+from services.image_service import format_asset_manifest_for_prompt
 from services.version_history import get_version
 from utils.file_block_parser import (
     FILE_BLOCK_OUTPUT_INSTRUCTIONS,
@@ -396,6 +397,10 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
                 f"Render it with this exact `src` URL, `alt=\"{blueprint.get('app_name', 'Brand')} Logo\"`, and an `onError` fallback, styled naturally to match the app's navigation.\n\n"
             )
 
+        surgical_manifest = format_asset_manifest_for_prompt(state.get("generated_assets"))
+        if surgical_manifest:
+            prompt += f"{surgical_manifest}\n\n"
+
         if is_theme_request:
             if pure_token_theme_swap:
                 prompt += (
@@ -467,6 +472,13 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
         if ref_visual_lang:
             prompt += f"\n\n{ref_visual_lang}\n"
 
+        motion_ir = state.get("motion_ir")
+        if motion_ir and "MANDATORY SCROLL CHOREOGRAPHY CONTRACT" not in (ref_visual_lang or ""):
+            from services.motion_inspector import format_motion_ir_for_prompt
+            ir_text = format_motion_ir_for_prompt(motion_ir)
+            if ir_text:
+                prompt += f"\n\n{ir_text}\n"
+
         # Only run dedicated SVG Craft when a real visual_metaphor is explicitly planned
         visual_metaphor = (blueprint.get("visual_metaphor") or "").strip()
         crafted_motif_code: str | None = None
@@ -494,6 +506,10 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
                 f"(render with `alt=\"{blueprint.get('app_name', 'Brand')} Logo\"` and an `onError` fallback).\n"
             )
 
+        asset_manifest_text = format_asset_manifest_for_prompt(state.get("generated_assets"))
+        if asset_manifest_text:
+            prompt += f"\n\n{asset_manifest_text}\n"
+
         if repair_instructions:
             prompt += f"\n\nREPAIR INSTRUCTIONS:\n{repair_instructions}\n"
 
@@ -514,6 +530,7 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
                     crafted_motif_code=crafted_motif_code,
                     reference_visual_language=ref_visual_lang,
                     project_id=project_id,
+                    generated_assets=state.get("generated_assets"),
                 )
             except Exception as phased_err:
                 print(f"[generate_code_node] Phased MVP codegen failed ({phased_err}); falling back to single-pass streaming.")
@@ -624,6 +641,16 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
         for issue in ast_issues:
             print(f"[generate_code_node] AST Pre-flight: {issue}")
 
+    # Deterministic Broken/Hallucinated External Image URL Healer (Zero 404/Blank Images)
+    generated_files, img_url_fixes = heal_broken_external_image_urls(
+        generated_files,
+        verified_assets=state.get("generated_assets"),
+        logo_url=blueprint.get("logo_url"),
+    )
+    if img_url_fixes:
+        for fix in img_url_fixes:
+            print(f"[generate_code_node] Visual Asset Shield: {fix}")
+
     # Universal Token Sanity Guard: prevent harsh black light-mode borders, glaring dark borders,
     # malformed hex/comma RGB vars, and low-contrast status tokens on every build path
     if isinstance(generated_files.get("src/index.css"), str):
@@ -695,6 +722,30 @@ def generate_code_node(state: ForgeState, runtime: Runtime[ProjectContext] = Non
             entry_file = "src/App.tsx"
             print(f"[generate_code_node] Synthesized missing src/App.tsx mounting {comp_name} from {main_cand}")
     
+    # Authoritative Pre-Browser Compiler Gate (tsc --noEmit + dev-mode Vite) + Bounded 3-Turn Multi-File Repair Agent
+    try:
+        from services.repair_agent import run_compiler_repair_loop
+
+        merged_deps_for_gate = dict(state.get("generated_dependencies") or {})
+        if getattr(artifact, "dependencies", None):
+            merged_deps_for_gate.update(artifact.dependencies)
+        gate_res = run_compiler_repair_loop(
+            generated_files,
+            dependencies=merged_deps_for_gate,
+            max_turns=3,
+            context_label="codegen",
+        )
+        if gate_res.get("files"):
+            generated_files = gate_res["files"]
+            react_code = generated_files.get("src/App.tsx") or react_code
+            if gate_res.get("turns_used", 0) > 0:
+                print(
+                    f"[generate_code_node] Compiler-in-the-Loop Repair Agent ran {gate_res['turns_used']} turn(s) "
+                    f"(ok={gate_res['ok']}, modified={gate_res.get('modified_files')})"
+                )
+    except Exception as gate_err:
+        print(f"[generate_code_node] Pre-browser compiler gate note: {gate_err}")
+
     # Also save the legacy single-file for debugging
     with open("output/ForgeUIPrototype.tsx", "w", encoding="utf-8") as f:
         f.write(react_code)

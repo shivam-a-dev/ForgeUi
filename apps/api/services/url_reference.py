@@ -13,6 +13,7 @@ clear message explaining why the URL could not be read and inviting a screenshot
 """
 
 import ipaddress
+import io
 import re
 import socket
 from urllib.parse import urlparse
@@ -118,7 +119,80 @@ def extract_reference_urls(text: str, max_urls: int = 2) -> list[str]:
     return found
 
 
-def _format_design_tokens_summary(domain: str, tokens: dict) -> str:
+def _build_scroll_storyboard(frames: list[tuple[str, bytes]]) -> bytes | None:
+    """
+    Stitches up to 4 scroll-depth screenshots (e.g. 0%, 25%, 55%, 85%) into a single
+    compact labeled 2x2 JPEG storyboard (1280x840) so multimodal models can visually
+    inspect scroll choreography at ~1 image's token cost.
+    """
+    if len(frames) < 2:
+        return None
+    try:
+        from PIL import Image, ImageDraw
+
+        tile_w, tile_h = 640, 400
+        banner_h = 26
+        cell_h = tile_h + banner_h
+        cols = 2
+        rows = 2 if len(frames) > 2 else 1
+        canvas = Image.new("RGB", (cols * tile_w, rows * cell_h), (12, 15, 23))
+        draw = ImageDraw.Draw(canvas)
+
+        for idx, (label, png_bytes) in enumerate(frames[:4]):
+            r = idx // cols
+            c = idx % cols
+            x0 = c * tile_w
+            y0 = r * cell_h
+            # Top label bar
+            draw.rectangle([x0, y0, x0 + tile_w - 1, y0 + banner_h - 1], fill=(20, 25, 38))
+            draw.text((x0 + 10, y0 + 6), label, fill=(148, 226, 255))
+            with Image.open(io.BytesIO(png_bytes)) as im:
+                rgb = im.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+                canvas.paste(rgb, (x0, y0 + banner_h))
+            draw.rectangle([x0, y0, x0 + tile_w - 1, y0 + cell_h - 1], outline=(45, 55, 78), width=1)
+
+        out = io.BytesIO()
+        canvas.save(out, format="JPEG", quality=82, optimize=True)
+        return out.getvalue()
+    except Exception as sb_err:
+        print(f"[url_reference] Storyboard stitch skipped: {sb_err}")
+        return None
+
+
+def _format_motion_profile_summary(domain: str, motion: dict) -> str:
+    """Formats live scroll-choreography telemetry into actionable engineering guidance."""
+    if not motion or not motion.get("has_scroll_choreography"):
+        return ""
+
+    parts = [f"\nScroll & Motion Choreography Observed on {domain} (IMPLEMENT EQUIVALENT MOTION MECHANICS):"]
+    libs = motion.get("detected_libraries") or []
+    if libs:
+        parts.append(f"- Animation Stack Detected on Reference: {', '.join(libs)}")
+    scroll_ratio = motion.get("page_height_ratio")
+    if scroll_ratio:
+        parts.append(f"- Page Scroll Runway: ~{scroll_ratio}x viewport height ({motion.get('scroll_height')}px total)")
+    if motion.get("navbar_morphs"):
+        parts.append(f"- Morphing Header/Navbar: {motion.get('navbar_morph_detail', 'Morphs into compact floating pill/blurred bar on scroll')}")
+    pinned_count = motion.get("pinned_stage_count", 0)
+    if pinned_count > 0:
+        parts.append(
+            f"- Pinned / Sticky Scroll Stages: {pinned_count} sticky or ScrollTrigger-pinned stage(s) detected "
+            f"(build equivalent tall runway `min-h-[200vh]`..`min-h-[260vh]` + `sticky top-0 h-screen` pinned stages)"
+        )
+    deltas = motion.get("observed_transform_behaviors") or []
+    if deltas:
+        parts.append(f"- Scrubbed Transform Mechanics Observed Across 0%→25%→55%→85% Scroll: {', '.join(deltas)}")
+    if motion.get("has_split_text_reveal"):
+        parts.append("- Kinetic Typography: Split word/character scrubbed reveal detected in display headlines")
+    parts.append(
+        "- Implementation Guidance: Use `gsap` + `ScrollTrigger` (inside `gsap.context()` with `ctx.revert()` cleanup) "
+        "or `framer-motion` `useScroll` + `useTransform` + `useSpring`. Use `overflow-x-clip` (never `overflow-hidden`) "
+        "on sticky ancestors, and ensure all scrolled sections reach `opacity: 1` reliably."
+    )
+    return "\n".join(parts)
+
+
+def _format_design_tokens_summary(domain: str, tokens: dict, motion: dict | None = None) -> str:
     """Formats extracted DOM computed styles into concise visual-language guidance (style only, no domain copy)."""
     parts = [f"Live Design Tokens Extracted from {domain} (VISUAL STYLE ONLY — DO NOT COPY SITE CONTENT):"]
     mode = tokens.get("surface_mode")
@@ -151,14 +225,21 @@ def _format_design_tokens_summary(domain: str, tokens: dict) -> str:
         parts.append(f"- Card Corner Radius: {tokens['card_radius']}")
     if tokens.get("nav_style"):
         parts.append(f"- Navigation Grammar: {tokens['nav_style']}")
+    motion_block = _format_motion_profile_summary(domain, motion or {})
+    if motion_block:
+        parts.append(motion_block)
     return "\n".join(parts)
 
 
-def capture_url_design_reference(url: str, timeout_ms: int = 18000) -> dict:
+def capture_url_design_reference(
+    url: str,
+    timeout_ms: int = 20000,
+    use_pro_browser_agent: bool = False,
+) -> dict:
     """
     Opens `url` in headless Chromium, validates accessibility (detecting login walls,
     HTTP 401/403/404, and anti-bot/CAPTCHA gates), and returns screenshot bytes + live
-    computed CSS design tokens.
+    computed CSS design tokens + structured `MotionIR` & 6-frame scroll filmstrip.
     """
     parsed = urlparse(url)
     domain = parsed.netloc or url
@@ -433,16 +514,45 @@ def capture_url_design_reference(url: str, timeout_ms: int = 18000) -> dict:
             )
 
             screenshot_bytes = page.screenshot(type="png", full_page=False)
+
+            # 4. Hybrid Tiered Motion Extraction (Dense Scroll Scanner + Vision Analyst / Pro Bounded ReAct Agent)
+            motion_profile: dict = {"has_scroll_choreography": False}
+            motion_ir: dict | None = None
+            storyboard_bytes: bytes | None = None
+            try:
+                from services.motion_inspector import format_motion_ir_for_prompt, inspect_reference_motion
+
+                motion_res = inspect_reference_motion(
+                    page=page,
+                    domain=domain,
+                    hero_png=screenshot_bytes,
+                    use_pro_browser_agent=use_pro_browser_agent,
+                )
+                motion_profile = motion_res.get("motion_profile") or {"has_scroll_choreography": False}
+                motion_ir = motion_res.get("motion_ir")
+                storyboard_bytes = motion_res.get("storyboard_bytes")
+            except Exception as motion_err:
+                print(f"[url_reference] Motion inspector note for {domain}: {motion_err}")
+
             browser.close()
 
-            visual_lang = _format_design_tokens_summary(domain, tokens or {})
+            visual_lang = _format_design_tokens_summary(domain, tokens or {}, motion=motion_profile)
+            if motion_ir:
+                from services.motion_inspector import format_motion_ir_for_prompt
+                ir_block = format_motion_ir_for_prompt(motion_ir)
+                if ir_block:
+                    visual_lang = f"{visual_lang}\n\n{ir_block}"
+
             return {
                 "status": "ok",
                 "url": url,
                 "final_url": final_url,
                 "domain": domain,
                 "screenshot_bytes": screenshot_bytes,
+                "storyboard_bytes": storyboard_bytes,
                 "tokens": tokens or {},
+                "motion_profile": motion_profile,
+                "motion_ir": motion_ir,
                 "reference_visual_language": visual_lang,
             }
 

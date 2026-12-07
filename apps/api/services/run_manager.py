@@ -805,20 +805,38 @@ class RunManager:
             # Capture any external design reference URLs mentioned in the prompt via headless Playwright
             url_reference_warnings: list[str] = []
             url_visual_languages: list[str] = []
+            extracted_motion_ir: dict | None = None
             try:
                 from services.url_reference import capture_url_design_reference, extract_reference_urls
 
                 ref_urls = extract_reference_urls(raw_user_request)
+                req_lower_for_motion = (raw_user_request or "").lower()
+                wants_deep_motion_agent = bool(
+                    run.model_tier == "pro"
+                    and any(
+                        kw in req_lower_for_motion
+                        for kw in ("scroll", "animat", "motion", "choreograph", "parallax", "sticky", "pin", "clone", "exact", "match")
+                    )
+                )
                 for ref_url in ref_urls:
                     self._broadcast(run, {
                         "event": "graph_update",
                         "data": json.dumps({
                             "node": "url_reference",
                             "status": "working",
-                            "message": f"Inspecting reference URL: {ref_url}",
+                            "message": (
+                                f"Running Pro Browser Motion Inspector on {ref_url}"
+                                if wants_deep_motion_agent
+                                else f"Inspecting design & scroll choreography from {ref_url}"
+                            ),
                         }),
                     })
-                    capture_res = await asyncio.to_thread(capture_url_design_reference, ref_url)
+                    capture_res = await asyncio.to_thread(
+                        capture_url_design_reference,
+                        ref_url,
+                        22000,
+                        wants_deep_motion_agent,
+                    )
                     if capture_res.get("status") == "ok" and capture_res.get("screenshot_bytes"):
                         raw_png = capture_res["screenshot_bytes"]
                         comp_bytes, comp_mime = _compress_image_for_vision(raw_png, "image/png")
@@ -830,12 +848,32 @@ class RunManager:
                             "source_url": ref_url,
                             "is_url_reference": True,
                         })
+                        # Attach 6-frame Scroll Filmstrip when scroll choreography is present
+                        sb_bytes = capture_res.get("storyboard_bytes")
+                        motion_prof = capture_res.get("motion_profile") or {}
+                        if capture_res.get("motion_ir") and not extracted_motion_ir:
+                            extracted_motion_ir = capture_res["motion_ir"]
+                        if sb_bytes and (motion_prof.get("has_scroll_choreography") or extracted_motion_ir):
+                            attached_images.append({
+                                "filename": f"url-scroll-storyboard-{domain}.jpg",
+                                "b64": base64.b64encode(sb_bytes).decode("utf-8"),
+                                "mime_type": "image/jpeg",
+                                "source_url": ref_url,
+                                "is_url_reference": True,
+                                "is_scroll_storyboard": True,
+                            })
                         if capture_res.get("reference_visual_language"):
                             url_visual_languages.append(capture_res["reference_visual_language"])
+                        stage_cnt = len((extracted_motion_ir or {}).get("stages") or [])
+                        motion_tag = (
+                            f" + {stage_cnt}-stage MotionIR ({(extracted_motion_ir or {}).get('inspection_mode', 'dense')})"
+                            if stage_cnt > 0
+                            else ""
+                        )
                         ok_evt = {
                             "node": "url_reference",
                             "status": "completed",
-                            "message": f"Captured design reference from {domain} (screenshot + live colors & fonts).",
+                            "message": f"Captured design reference from {domain} (screenshot + live tokens{motion_tag}).",
                         }
                         self._broadcast(run, {"event": "graph_update", "data": json.dumps(ok_evt)})
                         completed_steps.append(ok_evt)
@@ -964,6 +1002,7 @@ class RunManager:
                 "restore_version": None,
                 "restore_mode": None,
                 "reference_visual_language": merged_url_visual_lang,
+                "motion_ir": extracted_motion_ir,
                 "url_reference_warnings": url_reference_warnings,
                 "image_intent": "design_reference" if url_visual_languages else None,
             }

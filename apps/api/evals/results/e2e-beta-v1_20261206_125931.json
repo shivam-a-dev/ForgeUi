@@ -1,0 +1,506 @@
+{
+  "meta": {
+    "tag": "e2e-beta-v1",
+    "timestamp_utc": "2026-12-06T12:59:31.724847+00:00",
+    "git_sha": "bc32485",
+    "dataset_version": "1.0.0",
+    "model_tier": "free",
+    "tiers_executed": [
+      "3"
+    ]
+  },
+  "tier3": {
+    "model_tier": "free",
+    "total_apps": 5,
+    "pass1_vite_compile_rate_pct": 100.0,
+    "final_vite_compile_rate_pct": 100.0,
+    "zero_runtime_error_rate_pct": 100.0,
+    "static_audit_pass_rate_pct": 80.0,
+    "route_coverage_rate_pct": 100.0,
+    "critic_approval_rate_pct": 40.0,
+    "desktop_no_overflow_rate_pct": 100.0,
+    "mobile_no_overflow_rate_pct": 100.0,
+    "mean_initial_critic_score": 7.47,
+    "mean_final_critic_score": 8.2,
+    "mean_refiner_score_lift": 0.73,
+    "apps_refined": 5,
+    "latency_s": {
+      "mean": 170.2,
+      "median": 170.4,
+      "max": 229.7
+    },
+    "cost_usd": {
+      "total": 0.12425,
+      "mean_per_app": 0.02485
+    },
+    "mean_files_per_app": 13.2,
+    "mean_loc_per_app": 2011.0,
+    "cases": [
+      {
+        "id": "e2e_01_saas_analytics",
+        "archetype": "B2B SaaS Analytics Dashboard",
+        "project_id": "eval-e2e_01_saas_analytics-5477c4",
+        "fatal_error": null,
+        "pass1_vite_ok": true,
+        "pass1_render_error": null,
+        "final_vite_ok": true,
+        "final_vite_error": null,
+        "final_render_error": null,
+        "zero_runtime_errors": true,
+        "static_audit": {
+          "passed": true,
+          "esbuild_errors_count": 0,
+          "dead_links_count": 0,
+          "missing_mvp_pages_count": 0
+        },
+        "dom_hygiene": {
+          "console_errors_count": 0,
+          "console_errors_sample": [],
+          "desktop_horizontal_overflow": false,
+          "mobile_horizontal_overflow": false,
+          "broken_images": 0,
+          "axe_critical": 0,
+          "axe_serious": 0,
+          "screenshots_captured": 5
+        },
+        "routes_generated": 4,
+        "expected_min_routes": 3,
+        "route_target_met": true,
+        "file_count": 14,
+        "total_loc": 1842,
+        "render_passes": 2,
+        "visual_refiner_loops": 1,
+        "syntax_fixer_loops": 0,
+        "critic_passes": [
+          {
+            "pass": 1,
+            "completeness": 8,
+            "visual_craft": 6,
+            "interactivity": 8,
+            "mean_score": 7.33,
+            "is_approved": false,
+            "blocking_tickets": 6,
+            "issues_count": 9
+          },
+          {
+            "pass": 2,
+            "completeness": 9,
+            "visual_craft": 8,
+            "interactivity": 8,
+            "mean_score": 8.33,
+            "is_approved": true,
+            "blocking_tickets": 0,
+            "issues_count": 2
+          }
+        ],
+        "initial_critic_score": 7.33,
+        "final_critic_score": 8.33,
+        "critic_score_lift": 1.0,
+        "critic_approved": true,
+        "total_latency_s": 140.74,
+        "node_latencies_s": {
+          "guardrail": 1.09,
+          "clarify": 0.0,
+          "router": 0.0,
+          "generate_logo": 1.22,
+          "generate_code": 51.28,
+          "render_ui": 27.34,
+          "visual_critic": 16.18,
+          "visual_refiner": 41.91,
+          "summary": 1.72
+        },
+        "tokens": {
+          "llm_calls": 6,
+          "prompt_tokens": 31779,
+          "completion_tokens": 38843,
+          "paid_prompt_tokens": 30126,
+          "paid_completion_tokens": 38581,
+          "models_seen": {
+            "nvidia/nemotron-3.5-lightning-30b-a3b": 2,
+            "deepseek/deepseek-v4.1-flashdeepseek/deepseek-v4.1-flash": 2,
+            "z-ai/glm-5.3-flash": 2
+          }
+        },
+        "estimated_cost_usd": 0.02188
+      },
+      {
+        "id": "e2e_02_fintech_wallet",
+        "archetype": "Fintech Personal Finance App",
+        "project_id": "eval-e2e_02_fintech_wallet-957b0e",
+        "fatal_error": null,
+        "pass1_vite_ok": true,
+        "pass1_render_error": null,
+        "final_vite_ok": true,
+        "final_vite_error": null,
+        "final_render_error": null,
+        "zero_runtime_errors": true,
+        "static_audit": {
+          "passed": false,
+          "esbuild_errors_count": 0,
+          "dead_links_count": 0,
+          "missing_mvp_pages_count": 0
+        },
+        "dom_hygiene": {
+          "console_errors_count": 0,
+          "console_errors_sample": [],
+          "desktop_horizontal_overflow": false,
+          "mobile_horizontal_overflow": false,
+          "broken_images": 0,
+          "axe_critical": 0,
+          "axe_serious": 1,
+          "screenshots_captured": 5
+        },
+        "routes_generated": 4,
+        "expected_min_routes": 3,
+        "route_target_met": true,
+        "file_count": 12,
+        "total_loc": 2395,
+        "render_passes": 3,
+        "visual_refiner_loops": 2,
+        "syntax_fixer_loops": 0,
+        "critic_passes": [
+          {
+            "pass": 1,
+            "completeness": 8,
+            "visual_craft": 6,
+            "interactivity": 7,
+            "mean_score": 7,
+            "is_approved": false,
+            "blocking_tickets": 7,
+            "issues_count": 11
+          },
+          {
+            "pass": 2,
+            "completeness": 8,
+            "visual_craft": 6,
+            "interactivity": 8,
+            "mean_score": 7.33,
+            "is_approved": false,
+            "blocking_tickets": 6,
+            "issues_count": 11
+          },
+          {
+            "pass": 3,
+            "completeness": 9,
+            "visual_craft": 8,
+            "interactivity": 8,
+            "mean_score": 8.33,
+            "is_approved": false,
+            "blocking_tickets": 7,
+            "issues_count": 7
+          }
+        ],
+        "initial_critic_score": 7,
+        "final_critic_score": 8.33,
+        "critic_score_lift": 1.33,
+        "critic_approved": false,
+        "total_latency_s": 229.67,
+        "node_latencies_s": {
+          "guardrail": 0.9,
+          "clarify": 0.0,
+          "router": 0.0,
+          "generate_logo": 0.81,
+          "generate_code": 97.29,
+          "render_ui": 36.63,
+          "visual_critic": 35.86,
+          "visual_refiner": 56.83,
+          "summary": 1.33
+        },
+        "tokens": {
+          "llm_calls": 8,
+          "prompt_tokens": 62320,
+          "completion_tokens": 54170,
+          "paid_prompt_tokens": 60703,
+          "paid_completion_tokens": 54006,
+          "models_seen": {
+            "nvidia/nemotron-3.5-lightning-30b-a3b": 2,
+            "deepseek/deepseek-v4.1-flashdeepseek/deepseek-v4.1-flash": 3,
+            "z-ai/glm-5.3-flash": 3
+          }
+        },
+        "estimated_cost_usd": 0.03341
+      },
+      {
+        "id": "e2e_03_ecommerce_store",
+        "archetype": "E-Commerce Storefront",
+        "project_id": "eval-e2e_03_ecommerce_store-2f4250",
+        "fatal_error": null,
+        "pass1_vite_ok": true,
+        "pass1_render_error": null,
+        "final_vite_ok": true,
+        "final_vite_error": null,
+        "final_render_error": null,
+        "zero_runtime_errors": true,
+        "static_audit": {
+          "passed": true,
+          "esbuild_errors_count": 0,
+          "dead_links_count": 0,
+          "missing_mvp_pages_count": 0
+        },
+        "dom_hygiene": {
+          "console_errors_count": 0,
+          "console_errors_sample": [],
+          "desktop_horizontal_overflow": false,
+          "mobile_horizontal_overflow": false,
+          "broken_images": 0,
+          "axe_critical": 0,
+          "axe_serious": 1,
+          "screenshots_captured": 6
+        },
+        "routes_generated": 4,
+        "expected_min_routes": 2,
+        "route_target_met": true,
+        "file_count": 14,
+        "total_loc": 2549,
+        "render_passes": 2,
+        "visual_refiner_loops": 1,
+        "syntax_fixer_loops": 0,
+        "critic_passes": [
+          {
+            "pass": 1,
+            "completeness": 9,
+            "visual_craft": 6,
+            "interactivity": 8,
+            "mean_score": 7.67,
+            "is_approved": false,
+            "blocking_tickets": 7,
+            "issues_count": 9
+          },
+          {
+            "pass": 2,
+            "completeness": 8,
+            "visual_craft": 8,
+            "interactivity": 8,
+            "mean_score": 8,
+            "is_approved": true,
+            "blocking_tickets": 0,
+            "issues_count": 0
+          }
+        ],
+        "initial_critic_score": 7.67,
+        "final_critic_score": 8,
+        "critic_score_lift": 0.33,
+        "critic_approved": true,
+        "total_latency_s": 125.66,
+        "node_latencies_s": {
+          "guardrail": 0.99,
+          "clarify": 0.0,
+          "router": 0.0,
+          "generate_logo": 0.96,
+          "generate_code": 47.74,
+          "render_ui": 30.07,
+          "visual_critic": 14.26,
+          "visual_refiner": 30.28,
+          "summary": 1.36
+        },
+        "tokens": {
+          "llm_calls": 6,
+          "prompt_tokens": 34829,
+          "completion_tokens": 43045,
+          "paid_prompt_tokens": 33216,
+          "paid_completion_tokens": 42815,
+          "models_seen": {
+            "nvidia/nemotron-3.5-lightning-30b-a3b": 2,
+            "deepseek/deepseek-v4.1-flashdeepseek/deepseek-v4.1-flash": 2,
+            "z-ai/glm-5.3-flash": 2
+          }
+        },
+        "estimated_cost_usd": 0.02425
+      },
+      {
+        "id": "e2e_04_kanban_workspace",
+        "archetype": "Collaborative Sprint Kanban Workspace",
+        "project_id": "eval-e2e_04_kanban_workspace-789f8e",
+        "fatal_error": null,
+        "pass1_vite_ok": true,
+        "pass1_render_error": null,
+        "final_vite_ok": true,
+        "final_vite_error": null,
+        "final_render_error": null,
+        "zero_runtime_errors": true,
+        "static_audit": {
+          "passed": true,
+          "esbuild_errors_count": 0,
+          "dead_links_count": 0,
+          "missing_mvp_pages_count": 0
+        },
+        "dom_hygiene": {
+          "console_errors_count": 0,
+          "console_errors_sample": [],
+          "desktop_horizontal_overflow": false,
+          "mobile_horizontal_overflow": false,
+          "broken_images": 0,
+          "axe_critical": 0,
+          "axe_serious": 1,
+          "screenshots_captured": 5
+        },
+        "routes_generated": 4,
+        "expected_min_routes": 3,
+        "route_target_met": true,
+        "file_count": 13,
+        "total_loc": 1796,
+        "render_passes": 3,
+        "visual_refiner_loops": 2,
+        "syntax_fixer_loops": 0,
+        "critic_passes": [
+          {
+            "pass": 1,
+            "completeness": 8,
+            "visual_craft": 6,
+            "interactivity": 7,
+            "mean_score": 7,
+            "is_approved": false,
+            "blocking_tickets": 6,
+            "issues_count": 5
+          },
+          {
+            "pass": 2,
+            "completeness": 8,
+            "visual_craft": 8,
+            "interactivity": 7,
+            "mean_score": 7.67,
+            "is_approved": false,
+            "blocking_tickets": 4,
+            "issues_count": 7
+          },
+          {
+            "pass": 3,
+            "completeness": 9,
+            "visual_craft": 8,
+            "interactivity": 8,
+            "mean_score": 8.33,
+            "is_approved": false,
+            "blocking_tickets": 4,
+            "issues_count": 4
+          }
+        ],
+        "initial_critic_score": 7,
+        "final_critic_score": 8.33,
+        "critic_score_lift": 1.33,
+        "critic_approved": false,
+        "total_latency_s": 184.3,
+        "node_latencies_s": {
+          "guardrail": 1.31,
+          "clarify": 0.0,
+          "router": 0.0,
+          "generate_logo": 0.84,
+          "generate_code": 65.52,
+          "render_ui": 51.86,
+          "visual_critic": 21.94,
+          "visual_refiner": 39.13,
+          "summary": 3.7
+        },
+        "tokens": {
+          "llm_calls": 8,
+          "prompt_tokens": 49259,
+          "completion_tokens": 45032,
+          "paid_prompt_tokens": 47636,
+          "paid_completion_tokens": 44793,
+          "models_seen": {
+            "nvidia/nemotron-3.5-lightning-30b-a3b": 2,
+            "deepseek/deepseek-v4.1-flashdeepseek/deepseek-v4.1-flash": 3,
+            "z-ai/glm-5.3-flash": 3
+          }
+        },
+        "estimated_cost_usd": 0.0273
+      },
+      {
+        "id": "e2e_05_editorial_landing",
+        "archetype": "Developer Tool Product Landing Page",
+        "project_id": "eval-e2e_05_editorial_landing-fefdd9",
+        "fatal_error": null,
+        "pass1_vite_ok": true,
+        "pass1_render_error": null,
+        "final_vite_ok": true,
+        "final_vite_error": null,
+        "final_render_error": null,
+        "zero_runtime_errors": true,
+        "static_audit": {
+          "passed": true,
+          "esbuild_errors_count": 0,
+          "dead_links_count": 0,
+          "missing_mvp_pages_count": 0
+        },
+        "dom_hygiene": {
+          "console_errors_count": 0,
+          "console_errors_sample": [],
+          "desktop_horizontal_overflow": false,
+          "mobile_horizontal_overflow": false,
+          "broken_images": 0,
+          "axe_critical": 0,
+          "axe_serious": 1,
+          "screenshots_captured": 7
+        },
+        "routes_generated": 1,
+        "expected_min_routes": 1,
+        "route_target_met": true,
+        "file_count": 13,
+        "total_loc": 1472,
+        "render_passes": 3,
+        "visual_refiner_loops": 2,
+        "syntax_fixer_loops": 0,
+        "critic_passes": [
+          {
+            "pass": 1,
+            "completeness": 9,
+            "visual_craft": 8,
+            "interactivity": 8,
+            "mean_score": 8.33,
+            "is_approved": false,
+            "blocking_tickets": 0,
+            "issues_count": 5
+          },
+          {
+            "pass": 2,
+            "completeness": 9,
+            "visual_craft": 9,
+            "interactivity": 9,
+            "mean_score": 9,
+            "is_approved": false,
+            "blocking_tickets": 0,
+            "issues_count": 1
+          },
+          {
+            "pass": 3,
+            "completeness": 8,
+            "visual_craft": 8,
+            "interactivity": 8,
+            "mean_score": 8,
+            "is_approved": false,
+            "blocking_tickets": 3,
+            "issues_count": 5
+          }
+        ],
+        "initial_critic_score": 8.33,
+        "final_critic_score": 8,
+        "critic_score_lift": -0.33,
+        "critic_approved": false,
+        "total_latency_s": 170.42,
+        "node_latencies_s": {
+          "guardrail": 1.72,
+          "clarify": 0.0,
+          "router": 0.0,
+          "generate_logo": 1.02,
+          "generate_code": 67.23,
+          "render_ui": 39.12,
+          "visual_critic": 40.04,
+          "visual_refiner": 19.92,
+          "summary": 1.35
+        },
+        "tokens": {
+          "llm_calls": 8,
+          "prompt_tokens": 41136,
+          "completion_tokens": 25757,
+          "paid_prompt_tokens": 39517,
+          "paid_completion_tokens": 25518,
+          "models_seen": {
+            "nvidia/nemotron-3.5-lightning-30b-a3b": 2,
+            "deepseek/deepseek-v4.1-flashdeepseek/deepseek-v4.1-flash": 3,
+            "z-ai/glm-5.3-flash": 3
+          }
+        },
+        "estimated_cost_usd": 0.01741
+      }
+    ]
+  }
+}

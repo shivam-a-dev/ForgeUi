@@ -77,6 +77,7 @@ def render_ui_node(state: ForgeState, runtime: Runtime[ProjectContext] = None) -
             repair_instructions=repair_instructions,
             is_revision=is_revision,
             verification_contract=verification_contract,
+            motion_ir=state.get("motion_ir"),
         )
         evidence = render_result.get("visual_evidence") or {}
         active_render_error = evidence.get("render_error")

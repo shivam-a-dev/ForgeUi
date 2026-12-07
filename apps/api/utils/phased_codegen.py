@@ -474,6 +474,7 @@ def run_phased_mvp_codegen(
     crafted_motif_code: str | None = None,
     reference_visual_language: str | None = None,
     project_id: str | None = None,
+    generated_assets: list[dict] | None = None,
 ) -> MultiFileArtifact:
     """
     Execute the 3-Stage Phased Parallel MVP Pipeline:
@@ -507,6 +508,9 @@ def run_phased_mvp_codegen(
         else f'Render a crisp geometric monogram badge for `{blueprint.get("app_name", "App")}` using the primary brand gradient.'
     )
     ref_block = f"\nREFERENCE VISUAL LANGUAGE:\n{reference_visual_language}\n" if reference_visual_language else ""
+    from services.image_service import format_asset_manifest_for_prompt
+    asset_manifest_block = format_asset_manifest_for_prompt(generated_assets)
+    asset_block = f"\n{asset_manifest_block}\n" if asset_manifest_block else ""
 
     # ── STAGE 1: Shared Foundation (Tokens, Types, Rich Data, Store, Layout Shell) ──
     foundation_prompt = f"""You are a Staff Frontend Engineer & Product Designer building STAGE 1 (Shared Foundation & App Shell) of `{blueprint.get('app_name', 'the application')}`.
@@ -520,7 +524,7 @@ DESIGN DIRECTION:
 - Palette: {blueprint.get('palette_theme', '')}
 - Layout Strategy: {blueprint.get('layout_strategy', '')}
 - {logo_directive}
-{ref_block}
+{ref_block}{asset_block}
 
 COMPLETE MVP PAGES THAT WILL CONSUME YOUR FOUNDATION:
 {all_pages_json}
@@ -617,6 +621,8 @@ FILES TO EMIT IN STAGE 1 (emit ONLY foundation & shared shell files in THIS EXAC
         if crafted_motif_code
         else ""
     )
+    if asset_manifest_block:
+        motif_note = (motif_note + "\n\n" + asset_manifest_block).strip()
 
     import contextvars
 

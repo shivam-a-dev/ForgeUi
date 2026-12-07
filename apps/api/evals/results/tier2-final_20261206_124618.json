@@ -1,0 +1,246 @@
+{
+  "meta": {
+    "tag": "tier2-final",
+    "timestamp_utc": "2026-12-06T12:46:18.014187+00:00",
+    "git_sha": "bc32485",
+    "dataset_version": "1.0.0",
+    "model_tier": "free",
+    "tiers_executed": [
+      "2"
+    ]
+  },
+  "tier2": {
+    "total_fixtures": 10,
+    "all_expectations_passed": 10,
+    "expectation_pass_rate_pct": 100.0,
+    "raw_vite_compile_passes": 3,
+    "raw_vite_compile_rate_pct": 30.0,
+    "healed_vite_compile_passes": 10,
+    "healed_vite_compile_rate_pct": 100.0,
+    "compile_rate_lift_pts": 70.0,
+    "broken_build_recovery_rate_pct": 100.0,
+    "semantic_runtime_trap_catch_rate_pct": 100.0,
+    "heal_latency_ms": {
+      "mean": 136.1,
+      "max": 296.6
+    },
+    "vite_build_latency_ms": {
+      "mean": 723.8
+    },
+    "cases": [
+      {
+        "id": "heal_01_missing_alias_store",
+        "failure_mode": "Missing '@/lib/store' import (Rollup unresolved alias)",
+        "raw_vite_ok": false,
+        "raw_vite_error": "x Build failed in 425ms\nerror during build:\n[vite:load-fallback] Could not load /privatesrc/lib/store (imported by src/App.tsx): ENOENT: no such file or directory, open '/privatesrc/lib/store'",
+        "raw_semantic_diagnostics": 0,
+        "healed_vite_ok": true,
+        "healed_vite_error": "",
+        "healed_semantic_diagnostics": 0,
+        "repairs_applied": [
+          "Added named `export { App }` alongside default export in src/App.tsx",
+          "Auto-created missing shared store src/lib/store.tsx imported by src/App.tsx"
+        ],
+        "heal_ms": 296.6,
+        "vite_build_ms": 725.2,
+        "checks": {
+          "raw_failed_as_expected": true,
+          "healed_vite_compiled": true
+        },
+        "passed": true
+      },
+      {
+        "id": "heal_02_heroicons_v1_outline",
+        "failure_mode": "Foreign icon package '@heroicons/react/outline' (not in template)",
+        "raw_vite_ok": false,
+        "raw_vite_error": "x Build failed in 229ms\nerror during build:\n[vite]: Rollup failed to resolve import \"@heroicons/react/outline\" from \"/privatesrc/App.tsx\".\nThis is most likely unintended because it can break your application at runtime.\n",
+        "raw_semantic_diagnostics": 0,
+        "healed_vite_ok": true,
+        "healed_vite_error": "",
+        "healed_semantic_diagnostics": 0,
+        "repairs_applied": [
+          "Single-stack icon heal in src/App.tsx: rewrote '@heroicons/react/outline' -> lucide-react (X as XIcon, MoreVertical as DotsVerticalIcon, Search as SearchIcon, CheckCircle2 as CheckCircleIcon)",
+          "Added named `export { App }` alongside default export in src/App.tsx"
+        ],
+        "heal_ms": 155.6,
+        "vite_build_ms": 1126.6,
+        "checks": {
+          "raw_failed_as_expected": true,
+          "healed_vite_compiled": true
+        },
+        "passed": true
+      },
+      {
+        "id": "heal_03_react_icons_fa",
+        "failure_mode": "Foreign icon package 'react-icons/fa' (not in template)",
+        "raw_vite_ok": false,
+        "raw_vite_error": "x Build failed in 196ms\nerror during build:\n[vite]: Rollup failed to resolve import \"react-icons/fa\" from \"/privatesrc/App.tsx\".\nThis is most likely unintended because it can break your application at runtime.\nIf you do ",
+        "raw_semantic_diagnostics": 0,
+        "healed_vite_ok": true,
+        "healed_vite_error": "",
+        "healed_semantic_diagnostics": 0,
+        "repairs_applied": [
+          "Single-stack icon heal in src/App.tsx: rewrote 'react-icons/fa' -> lucide-react (Home as FaHome, User as FaUser, Settings as FaCog, Bell as FaBell)",
+          "Added named `export { App }` alongside default export in src/App.tsx"
+        ],
+        "heal_ms": 130.0,
+        "vite_build_ms": 985.1,
+        "checks": {
+          "raw_failed_as_expected": true,
+          "healed_vite_compiled": true
+        },
+        "passed": true
+      },
+      {
+        "id": "heal_04_hallucinated_page_import",
+        "failure_mode": "Hallucinated relative page import './pages/Analytics' missing from VFS",
+        "raw_vite_ok": false,
+        "raw_vite_error": "x Build failed in 191ms\nerror during build:\nCould not resolve \"./pages/Analytics\" from \"src/App.tsx\"\nfile: /privatesrc/App.tsx",
+        "raw_semantic_diagnostics": 0,
+        "healed_vite_ok": true,
+        "healed_vite_error": "",
+        "healed_semantic_diagnostics": 0,
+        "repairs_applied": [
+          "Added named `export { App }` alongside default export in src/App.tsx",
+          "Auto-created missing local module src/pages/Analytics.tsx imported by src/App.tsx"
+        ],
+        "heal_ms": 121.0,
+        "vite_build_ms": 624.5,
+        "checks": {
+          "raw_failed_as_expected": true,
+          "healed_vite_compiled": true
+        },
+        "passed": true
+      },
+      {
+        "id": "heal_05_named_vs_default_export_mismatch",
+        "failure_mode": "Default import of a file that only exports a named symbol (Rollup export error)",
+        "raw_vite_ok": false,
+        "raw_vite_error": "x Build failed in 278ms\nerror during build:\nsrc/App.tsx (2:7): \"default\" is not exported by \"src/components/MetricCard.tsx\", imported by \"src/App.tsx\".\nfile: /privatesrc/App.tsx:2:7\n1: import React from 'react';\n2: impor",
+        "raw_semantic_diagnostics": 1,
+        "healed_vite_ok": true,
+        "healed_vite_error": "",
+        "healed_semantic_diagnostics": 0,
+        "repairs_applied": [
+          "Added missing `export default MetricCard` in src/components/MetricCard.tsx",
+          "Added named `export { App }` alongside default export in src/App.tsx"
+        ],
+        "heal_ms": 113.6,
+        "vite_build_ms": 518.8,
+        "checks": {
+          "raw_failed_as_expected": true,
+          "healed_vite_compiled": true
+        },
+        "passed": true
+      },
+      {
+        "id": "heal_06_missing_cn_import",
+        "failure_mode": "Undeclared `cn(...)` utility call without importing src/lib/utils",
+        "raw_vite_ok": true,
+        "raw_vite_error": "",
+        "raw_semantic_diagnostics": 1,
+        "healed_vite_ok": true,
+        "healed_vite_error": "",
+        "healed_semantic_diagnostics": 0,
+        "repairs_applied": [
+          "Auto-imported missing `cn` helper in src/App.tsx",
+          "Added named `export { App }` alongside default export in src/App.tsx"
+        ],
+        "heal_ms": 118.1,
+        "vite_build_ms": 548.8,
+        "checks": {
+          "healed_vite_compiled": true,
+          "semantic_bug_caught": true,
+          "healed_semantic_clean": true
+        },
+        "passed": true
+      },
+      {
+        "id": "heal_07_invalid_lucide_icon_name",
+        "failure_mode": "Hallucinated lucide-react icon export (`NonExistentMegaSparkleIcon`)",
+        "raw_vite_ok": false,
+        "raw_vite_error": "x Build failed in 594ms\nerror during build:\nsrc/App.tsx (2:9): \"NonExistentMegaSparkleIcon\" is not exported by \"../../../../../../../Users/shivamsingh/Documents/projects/ForgeUi/apps/api/vite_template/node_modules/lucide",
+        "raw_semantic_diagnostics": 1,
+        "healed_vite_ok": true,
+        "healed_vite_error": "",
+        "healed_semantic_diagnostics": 0,
+        "repairs_applied": [
+          "Added named `export { App }` alongside default export in src/App.tsx",
+          "Import healing in src/App.tsx: aliased invalid lucide icon 'NonExistentMegaSparkleIcon' -> 'Sparkles'"
+        ],
+        "heal_ms": 107.2,
+        "vite_build_ms": 851.8,
+        "checks": {
+          "raw_failed_as_expected": true,
+          "healed_vite_compiled": true
+        },
+        "passed": true
+      },
+      {
+        "id": "heal_08_hex_and_hsl_css_tokens",
+        "failure_mode": "Hex/HSL CSS variables in index.css instead of Tailwind RGB triplets",
+        "raw_vite_ok": true,
+        "raw_vite_error": "",
+        "raw_semantic_diagnostics": 0,
+        "healed_vite_ok": true,
+        "healed_vite_error": "",
+        "healed_semantic_diagnostics": 0,
+        "repairs_applied": [
+          "Normalized 4 CSS token value(s) in src/index.css",
+          "Added named `export { App }` alongside default export in src/App.tsx"
+        ],
+        "heal_ms": 104.8,
+        "vite_build_ms": 493.7,
+        "checks": {
+          "healed_vite_compiled": true,
+          "css_tokens_normalized_to_rgb": true
+        },
+        "passed": true
+      },
+      {
+        "id": "heal_09_tdz_reference_before_declaration",
+        "failure_mode": "Temporal Dead Zone (TS2448): StatCard.defaultProps used before `const StatCard`",
+        "raw_vite_ok": true,
+        "raw_vite_error": "",
+        "raw_semantic_diagnostics": 2,
+        "healed_vite_ok": true,
+        "healed_vite_error": "",
+        "healed_semantic_diagnostics": 2,
+        "repairs_applied": [
+          "Added named `export { App }` alongside default export in src/App.tsx"
+        ],
+        "heal_ms": 103.1,
+        "vite_build_ms": 482.3,
+        "checks": {
+          "healed_vite_compiled": true,
+          "semantic_bug_caught": true
+        },
+        "passed": true
+      },
+      {
+        "id": "heal_10_composite_multi_failure",
+        "failure_mode": "Composite failure: @/lib/store + @heroicons/react/solid + missing page + missing cn",
+        "raw_vite_ok": false,
+        "raw_vite_error": "x Build failed in 145ms\nerror during build:\n[vite]: Rollup failed to resolve import \"@heroicons/react/solid\" from \"/privatesrc/App.tsx\".\nThis is most likely unintended because it can break your application at runtime.\nIf",
+        "raw_semantic_diagnostics": 1,
+        "healed_vite_ok": true,
+        "healed_vite_error": "",
+        "healed_semantic_diagnostics": 0,
+        "repairs_applied": [
+          "Auto-imported missing `cn` helper in src/App.tsx",
+          "Single-stack icon heal in src/App.tsx: rewrote '@heroicons/react/solid' -> lucide-react (BarChart3 as ChartBarIcon, Settings as CogIcon)",
+          "Added named `export { App }` alongside default export in src/App.tsx",
+          "Auto-created missing shared store src/lib/store.tsx imported by src/App.tsx",
+          "Auto-created missing local module src/pages/Billing.tsx imported by src/App.tsx"
+        ],
+        "heal_ms": 111.4,
+        "vite_build_ms": 881.5,
+        "checks": {
+          "raw_failed_as_expected": true,
+          "healed_vite_compiled": true
+        },
+        "passed": true
+      }
+    ]
+  }
+}

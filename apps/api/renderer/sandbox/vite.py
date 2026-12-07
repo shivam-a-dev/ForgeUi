@@ -82,6 +82,7 @@ class ViteSandboxProvider(SandboxProvider):
         repair_instructions: str = "",
         is_revision: bool = False,
         verification_contract: dict | None = None,
+        motion_ir: dict | None = None,
     ) -> dict[str, Any]:
         from playwright.sync_api import sync_playwright
         from ..browser_agent import BrowserAgent
@@ -119,6 +120,7 @@ class ViteSandboxProvider(SandboxProvider):
                         blueprint=blueprint,
                         repair_instructions=repair_instructions,
                         is_revision=is_revision,
+                        motion_ir=motion_ir,
                     )
                 except Exception as qa_err:
                     print(f"[ViteSandbox] QA audit failed: {qa_err}, falling back to static audit")

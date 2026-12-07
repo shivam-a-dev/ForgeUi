@@ -78,16 +78,16 @@ const FANNING_STATS = [
     offsetClass: '',
     stat: '4-Stage',
     label: 'Autonomous LangGraph Engine',
-    detail: 'Plan, multi-file codegen, real Vite compilation, and Playwright visual verification orchestrated in one loop.',
+    detail: 'Plan, bespoke visual assets, multi-file codegen, real Vite compilation, and Playwright QA orchestrated in one closed loop.',
     accent: 'from-indigo-500/25 via-blue-500/10 to-transparent',
     statColor: 'from-[#A5B4FC] via-[#60A5FA] to-[#22D3EE]',
   },
   {
     side: 'right' as const,
     offsetClass: 'md:mt-20',
-    stat: '<500ms',
-    label: 'Cached Vite + Tailwind v4 Builds',
-    detail: 'Every turn compiles the exact production bundle audited by Chromium — zero Sandpack or CDN styling drift.',
+    stat: '100%',
+    label: 'tsc + Vite Compiler Gate',
+    detail: 'Every turn runs real TypeScript checking and Vite bundling backed by a 4-turn multi-file Repair Agent before Chromium renders.',
     accent: 'from-cyan-500/25 via-blue-500/10 to-transparent',
     statColor: 'from-[#22D3EE] via-[#60A5FA] to-[#818CF8]',
   },
@@ -103,9 +103,9 @@ const FANNING_STATS = [
   {
     side: 'right' as const,
     offsetClass: 'md:mt-20',
-    stat: '100%',
-    label: 'Playwright Visual & WCAG QA',
-    detail: 'Automated desktop & mobile inspection catches contrast issues, harsh borders, and layout overflow before handoff.',
+    stat: '0',
+    label: 'Broken Images or Motion Failures',
+    detail: 'Parallel AI imagery, bespoke SVG marks, GSAP scroll-stage sweeps, and WCAG contrast checks verify every screen before handoff.',
     accent: 'from-emerald-500/20 via-cyan-500/10 to-transparent',
     statColor: 'from-[#6EE7B7] via-[#22D3EE] to-[#60A5FA]',
   },
@@ -466,14 +466,14 @@ export function ProductLandingPage({ isAuthenticated }: ProductLandingPageProps)
                       </span>
                     </div>
                     <h3 className="text-2xl sm:text-3xl font-heading font-bold text-white tracking-tight">
-                      Multi-Page React + Vite Engine
+                      Compiler-Gated React + Vite Engine
                     </h3>
                     <p className="mt-3 text-sm sm:text-[15px] text-neutral-400 leading-relaxed">
-                      Generates clean modular TypeScript & Tailwind v4 apps with shared navigation shells and real Vite bundling — zero Sandpack drift.
+                      Generates modular TypeScript & Tailwind apps verified by a live <code>tsc --noEmit</code> + Vite compiler gate and a 4-turn multi-file Repair Agent before preview boot.
                     </p>
                   </div>
                   <div className="relative z-10 mt-8 grid grid-cols-3 gap-2.5 font-mono text-[11px]">
-                    {['App.tsx', 'Layout.tsx', 'index.css'].map((f) => (
+                    {['tsc --noEmit', 'Vite Bundle', '4-Turn Repair'].map((f) => (
                       <div key={f} className="rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 py-2.5 text-cyan-300 text-center">
                         {f}
                       </div>
@@ -698,6 +698,89 @@ export function ProductLandingPage({ isAuthenticated }: ProductLandingPageProps)
                     <p className="mt-3 text-sm sm:text-[15px] text-neutral-400 leading-relaxed">
                       Upload PRDs, PDFs, and UI reference screenshots into organized collections — with passwordless Magic Link, Google, and GitHub sign-in keeping every user&apos;s workspace strictly isolated.
                     </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Card 7: AI Visual Assets & Bespoke Geometric SVG Brand Marks */}
+              <div
+                style={{ '--mx': '50%', '--my': '0%' } as React.CSSProperties}
+                className="spotlight-bento-card group relative rounded-[28px] p-px bg-white/[0.08] overflow-hidden"
+              >
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity duration-300"
+                  style={{
+                    background:
+                      'radial-gradient(600px circle at var(--mx) var(--my), rgba(249,115,22,0.32), transparent 40%)',
+                  }}
+                />
+                <div className="relative h-full rounded-[27px] bg-[#0D111C] p-7 sm:p-9 flex flex-col justify-between overflow-hidden">
+                  <div className="relative z-10">
+                    <div className="flex items-center justify-between mb-6">
+                      <span className="inline-flex items-center justify-center size-11 rounded-2xl bg-amber-500/15 border border-amber-400/25 text-amber-300">
+                        <ImageIcon className="size-5" />
+                      </span>
+                      <span className="rounded-full bg-amber-500/10 border border-amber-400/25 px-2.5 py-1 text-[10px] font-mono text-amber-300 uppercase">
+                        Auto-Hosted
+                      </span>
+                    </div>
+                    <h3 className="text-2xl sm:text-3xl font-heading font-bold text-white tracking-tight">
+                      AI Visual Assets &amp; Bespoke SVG Marks
+                    </h3>
+                    <p className="mt-3 text-sm sm:text-[15px] text-neutral-400 leading-relaxed">
+                      Concurrently crafts geometric SVG brand logos, art-directed hero &amp; product photography, and 4 studio portrait avatars hosted on permanent CDN — with a broken-URL shield so zero blank images ship.
+                    </p>
+                  </div>
+                  <div className="relative z-10 mt-8 grid grid-cols-3 gap-2.5 font-mono text-[11px]">
+                    {['Bespoke SVG', 'Editorial AI', '4× Avatars'].map((tag) => (
+                      <div key={tag} className="rounded-2xl border border-white/[0.07] bg-white/[0.03] px-3 py-2.5 text-amber-200 text-center">
+                        {tag}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Card 8: Scroll Choreography & URL Motion Inspector (Staggered) */}
+              <div
+                style={{ '--mx': '50%', '--my': '0%' } as React.CSSProperties}
+                className="spotlight-bento-card md:mt-12 group relative rounded-[28px] p-px bg-white/[0.08] overflow-hidden"
+              >
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity duration-300"
+                  style={{
+                    background:
+                      'radial-gradient(600px circle at var(--mx) var(--my), rgba(16,185,129,0.32), transparent 40%)',
+                  }}
+                />
+                <div className="relative h-full rounded-[27px] bg-[#0D111C] p-7 sm:p-9 flex flex-col justify-between overflow-hidden">
+                  <div className="relative z-10">
+                    <div className="flex items-center justify-between mb-6">
+                      <span className="inline-flex items-center justify-center size-11 rounded-2xl bg-emerald-500/15 border border-emerald-400/25 text-emerald-300">
+                        <Sparkles className="size-5" />
+                      </span>
+                      <span className="rounded-full bg-emerald-500/10 border border-emerald-400/25 px-2.5 py-1 text-[10px] font-mono text-emerald-300 uppercase">
+                        GSAP + Lenis
+                      </span>
+                    </div>
+                    <h3 className="text-2xl sm:text-3xl font-heading font-bold text-white tracking-tight">
+                      Scroll Choreography &amp; URL Motion Inspector
+                    </h3>
+                    <p className="mt-3 text-sm sm:text-[15px] text-neutral-400 leading-relaxed">
+                      Paste any public webpage URL to extract live DOM tokens, a 12-stop scroll scan, and a typed MotionIR — compiled onto GSAP ScrollTrigger + Lenis primitives and verified across 0% → 50% → 100% sweeps.
+                    </p>
+                  </div>
+                  <div className="relative z-10 mt-8 rounded-2xl border border-white/[0.07] bg-[#080B13] p-4 space-y-2 text-xs font-mono">
+                    <div className="flex justify-between text-emerald-300">
+                      <span>✓ MotionIR Stage Sweep</span>
+                      <span>0% → 50% → 100%</span>
+                    </div>
+                    <div className="flex justify-between text-cyan-300">
+                      <span>✓ Smooth Scroll Runtime</span>
+                      <span>Lenis + GSAP</span>
+                    </div>
                   </div>
                 </div>
               </div>

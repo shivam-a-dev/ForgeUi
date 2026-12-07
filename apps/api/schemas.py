@@ -644,6 +644,89 @@ class ProjectBlueprint(BaseModel):
     unresolved_questions: list[str]
 
 
+MotionPattern = Literal[
+    "morphing_pill_nav",
+    "pinned_hero_expand",
+    "scrubbed_text_reveal",
+    "angled_card_fan",
+    "pinned_orbital_showcase",
+    "horizontal_scroll_track",
+    "sticky_split_narrative",
+    "parallax_float_layer",
+    "stagger_scale_grid",
+    "surface_contrast_shift",
+]
+
+
+class MotionStageSpec(BaseModel):
+    """Structured per-section scroll choreography contract within MotionIR."""
+    order: int = Field(description="1-based vertical order of this stage down the page.")
+    section_name: str = Field(description="Human-readable section role (e.g. 'Navigation', 'Hero', 'Manifesto', 'Showcase', 'Process').")
+    pattern: MotionPattern = Field(description="Canonical composable motion primitive matching the observed choreography.")
+    runway_vh: int = Field(
+        default=180,
+        description="Vertical scroll runway height in viewport units (e.g. 220 for pinned hero, 260 for orbital showcase, 100 for non-pinned)."
+    )
+    scrub: float = Field(
+        default=0.8,
+        description="GSAP ScrollTrigger scrub smoothing in seconds (0.5 - 1.2 for silky momentum)."
+    )
+    surface_theme: Literal["dark", "light", "accent"] = Field(
+        default="dark",
+        description="Dominant background tone for this section so dark/light alternating bands are preserved."
+    )
+    motion_mechanics: str = Field(
+        description="Exact observed transform/opacity behavior (e.g. 'Hero preview card expands from scale(0.84) to 1.0 with rounded-3xl -> rounded-xl while floating metric chips drift upward with parallax')."
+    )
+    primitive_component: str = Field(
+        description="Target component from '@/lib/motion-primitives' (e.g. 'MorphingPillNav', 'PinnedHeroStage', 'ScrubbedTextReveal', 'AngledCardFan', 'PinnedOrbitalShowcase', 'HorizontalScrollTrack', 'StickySplitNarrative', 'ParallaxLayer', 'StaggerScaleGrid')."
+    )
+    params: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Optional numeric/style hints for the primitive (e.g. {'initialScale': 0.85, 'tiltDegrees': 12, 'steps': 4})."
+    )
+
+
+class MotionIR(BaseModel):
+    """
+    Canonical Motion Intermediate Representation (Motion IR) bridging reference URL
+    inspection -> composable code generation -> deterministic Playwright verification.
+    """
+    source_domain: str = Field(default="", description="Reference domain inspected (e.g. 'www.outcrowd.io').")
+    inspection_mode: Literal["dense_scanner", "pro_react_browser", "prompt_inferred"] = Field(
+        default="dense_scanner",
+        description="Which observation engine produced this MotionIR."
+    )
+    has_scroll_choreography: bool = Field(
+        default=True,
+        description="True when meaningful scroll-linked choreography (pinning, scrubbing, parallax, nav morphing) should be engineered."
+    )
+    smooth_scroll: bool = Field(
+        default=True,
+        description="Whether to wrap the page in <SmoothScrollProvider> (Lenis synced to GSAP ScrollTrigger)."
+    )
+    lenis_lerp: float = Field(
+        default=0.09,
+        description="Lenis inertia smoothing factor (0.07 - 0.12)."
+    )
+    estimated_page_runway_vh: int = Field(
+        default=650,
+        description="Recommended total vertical scroll height in vh across all stages."
+    )
+    detected_libraries: list[str] = Field(
+        default_factory=list,
+        description="Motion libraries observed on reference (e.g. ['GSAP / ScrollTrigger', 'Lenis Smooth Scroll'])."
+    )
+    choreography_summary: str = Field(
+        default="",
+        description="2-3 sentence art-director brief describing the overall pacing, alternating dark/light rhythm, and scroll feel."
+    )
+    stages: list[MotionStageSpec] = Field(
+        default_factory=list,
+        description="Ordered list of scroll-choreographed stages to implement and verify."
+    )
+
+
 class ForgeState(TypedDict, total=False):
     mode: Literal["plan", "build"]
     code_artifact: dict
@@ -700,6 +783,7 @@ class ForgeState(TypedDict, total=False):
     logo_url: str | None
     previous_logo_url: str | None
     should_create_logo: bool | None
+    generated_assets: list[dict] | None
 
     design_fork_type: str | None
     selected_design_archetype: str | None
@@ -715,6 +799,7 @@ class ForgeState(TypedDict, total=False):
     image_intent: str | None
     image_intent_reasoning: str | None
     reference_visual_language: str | None
+    motion_ir: dict | None
     url_reference_warnings: list[str] | None
 
     # Context for regression-safe follow-ups
