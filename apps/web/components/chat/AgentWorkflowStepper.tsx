@@ -19,6 +19,8 @@ import { LiveAgentViewer } from '@/components/preview/LiveAgentViewer';
 
 const nodeTitleMap: Record<string, string> = {
   url_reference: 'Design Reference URL',
+  blueprint_setup: 'Architecture & Brand Identity',
+  builder_agent: 'Autonomous UI Builder & Live Verifier',
   router: 'Scope & Intent Classification',
   patch: 'Surgical Patch Planning',
   evolve: 'Feature Architecture Planning',

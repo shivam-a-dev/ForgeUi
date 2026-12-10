@@ -4,6 +4,7 @@
 import * as React from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getProjects, createProject, renameProject, deleteProject } from '@/lib/api';
+import { broadcastProjectEvent } from '@/hooks/useProjectCollaboration';
 import { useProjectStore } from '@/store/projectStore';
 import { Project } from '@/lib/types';
 
@@ -75,6 +76,7 @@ export function useRenameProjectMutation() {
           : old
       );
       queryClient.invalidateQueries({ queryKey: projectKeys.all });
+      void broadcastProjectEvent(projectId, 'project_renamed', { title });
     },
   });
 }

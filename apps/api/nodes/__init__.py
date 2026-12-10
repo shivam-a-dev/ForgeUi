@@ -18,6 +18,7 @@ from nodes.critic import visual_critic_node
 from nodes.visual_refiner import visual_refiner_node
 from nodes.summary import summary_node
 from nodes.syntax_fixer import syntax_fixer_node
+from nodes.builder_agent import blueprint_setup_node, builder_agent_node
 
 __all__ = [
     "guardrail_node",
@@ -38,5 +39,7 @@ __all__ = [
     "visual_refiner_node",
     "syntax_fixer_node",
     "summary_node",
+    "blueprint_setup_node",
+    "builder_agent_node",
 ]
 

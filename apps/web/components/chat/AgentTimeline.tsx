@@ -18,6 +18,8 @@ import { GenerationFailureCard } from '@/components/chat/GenerationFailureCard';
 import { SuggestedRefinements } from '@/components/chat/SuggestedRefinements';
 import { ClarificationCard } from '@/components/chat/ClarificationCard';
 import { CopyMessageButton } from '@/components/chat/CopyMessageButton';
+import { LinkifiedText } from '@/components/chat/LinkifiedText';
+import { MarkdownMessage } from '@/components/chat/MarkdownMessage';
 import { useGenerationStore } from '@/store/generationStore';
 import { cn } from 'cn';
 
@@ -381,7 +383,7 @@ export default function AgentTimeline({
                               </span>
                             )}
                             <div className="rounded-2xl rounded-tr-xs bg-white/[0.04] border border-white/[0.08] px-4 py-2.5 max-w-[88%] text-sm text-neutral-400 leading-relaxed whitespace-pre-wrap break-words">
-                              {rTurn.userPrompt}
+                              <LinkifiedText text={rTurn.userPrompt || ''} variant="reverted" />
                             </div>
                           </div>
 
@@ -674,7 +676,7 @@ export default function AgentTimeline({
                         </div>
                       );
                     })()}
-                    {turn.userPrompt}
+                    <LinkifiedText text={turn.userPrompt || ''} variant="user" />
                   </div>
                   {turn.userPrompt && (
                     <div className="mt-1 mr-0.5 flex items-center justify-end gap-1">
@@ -787,9 +789,9 @@ export default function AgentTimeline({
                     <div className="bg-gradient-to-b from-[#121622] to-[#0A0D15] border-t border-white/[0.12] border-x border-white/[0.06] border-b border-black/60 rounded-2xl rounded-tl-xs p-5 shadow-[0_10px_28px_rgba(0,0,0,0.55),0_2px_6px_rgba(0,0,0,0.4),inset_0_1px_0_rgba(255,255,255,0.1),inset_0_-1px_0_rgba(0,0,0,0.5)] w-full text-neutral-200">
                       {/* Part A: AI Response Message */}
                       {turn.assistantMessage ? (
-                        <div className="text-sm text-slate-200 leading-relaxed font-normal whitespace-pre-wrap">
-                          {turn.assistantMessage.replace(/^request blocked:?\s*/i, '')}
-                        </div>
+                        <MarkdownMessage
+                          text={turn.assistantMessage.replace(/^request blocked:?\s*/i, '')}
+                        />
                       ) : isTurnGenerating ? (
                         <ShimmerLoadingText />
                       ) : null}

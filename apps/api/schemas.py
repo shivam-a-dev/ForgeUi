@@ -614,7 +614,7 @@ class ProjectBlueprint(BaseModel):
 
     logo_concept: str = Field(
         default="",
-        description="A concise brand emblem concept tailored to this product's name and domain. Avoid generic placeholder icons."
+        description="Leave empty ('') unless the user explicitly requested a specific logo design, symbol, or motif in their prompt. NEVER invent a logo description or visual metaphor when the user did not specify one."
     )
 
     logo_url: str | None = Field(
@@ -784,6 +784,10 @@ class ForgeState(TypedDict, total=False):
     previous_logo_url: str | None
     should_create_logo: bool | None
     generated_assets: list[dict] | None
+    routes: list[dict] | None
+    usage_stats: dict | None
+    last_completed_stage: str | None
+    failed_node: str | None
 
     design_fork_type: str | None
     selected_design_archetype: str | None

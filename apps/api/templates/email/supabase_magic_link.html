@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>ForgeUI Access Link</title>
+  </head>
+  <body style="margin:0;padding:0;background-color:#080A10;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif;color:#F8FAFC;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#080A10;padding:36px 16px;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background-color:#0E131F;border:1px solid #1E293B;border-radius:20px;overflow:hidden;">
+            <tr>
+              <td style="height:4px;background:linear-gradient(90deg,#6366F1 0%,#4F7CF6 50%,#22D3EE 100%);font-size:0;line-height:0;">&nbsp;</td>
+            </tr>
+
+            <tr>
+              <td style="padding:28px 32px 20px;border-bottom:1px solid #1E293B;">
+                <table role="presentation" cellpadding="0" cellspacing="0">
+                  <tr>
+                    <td style="width:32px;height:32px;border-radius:10px;background:linear-gradient(135deg,#6366F1,#22D3EE);text-align:center;vertical-align:middle;font-weight:800;font-size:15px;color:#FFFFFF;">
+                      F
+                    </td>
+                    <td style="padding-left:10px;">
+                      <div style="font-size:15px;font-weight:700;letter-spacing:-0.02em;color:#FFFFFF;">ForgeUI</div>
+                      <div style="font-size:11px;color:#64748B;">Autonomous UI Studio</div>
+                    </td>
+                  </tr>
+                </table>
+
+                <h1 style="margin:20px 0 0;font-size:22px;line-height:1.3;font-weight:700;letter-spacing:-0.02em;color:#FFFFFF;">
+                  {{ if .Data.invited_to_project_title }}Open {{ .Data.invited_to_project_title }} in ForgeUI{{ else }}Sign in to ForgeUI{{ end }}
+                </h1>
+              </td>
+            </tr>
+
+            <tr>
+              <td style="padding:24px 32px 28px;">
+                {{ if .Data.invited_to_project_title }}
+                <p style="margin:0 0 18px;font-size:14px;line-height:1.65;color:#CBD5E1;">
+                  <strong style="color:#FFFFFF;">{{ if .Data.invited_by }}{{ .Data.invited_by }}{{ else }}A teammate{{ end }}</strong>
+                  shared <strong style="color:#FFFFFF;">{{ .Data.invited_to_project_title }}</strong> with you{{ if .Data.invited_role }} as a <strong style="color:#38BDF8;text-transform:capitalize;">{{ .Data.invited_role }}</strong>{{ end }}.
+                </p>
+                {{ else }}
+                <p style="margin:0 0 18px;font-size:14px;line-height:1.65;color:#CBD5E1;">
+                  Click the button below to sign in to your <strong style="color:#FFFFFF;">ForgeUI Studio</strong> workspace securely &mdash; no password needed.
+                </p>
+                {{ end }}
+
+                <table role="presentation" cellpadding="0" cellspacing="0" style="margin:24px 0;">
+                  <tr>
+                    <td align="center" style="border-radius:12px;background:linear-gradient(90deg,#6366F1 0%,#4F7CF6 55%,#22D3EE 100%);">
+                      <a href="{{ .ConfirmationURL }}" target="_blank" style="display:inline-block;padding:13px 26px;font-size:14px;font-weight:600;color:#FFFFFF;text-decoration:none;border-radius:12px;">
+                        {{ if .Data.invited_to_project_title }}Open Shared Project &rarr;{{ else }}Sign in to ForgeUI &rarr;{{ end }}
+                      </a>
+                    </td>
+                  </tr>
+                </table>
+
+                <p style="margin:18px 0 0;font-size:11px;line-height:1.5;color:#64748B;word-break:break-all;">
+                  Or paste this link into your browser:<br />
+                  <a href="{{ .ConfirmationURL }}" style="color:#38BDF8;text-decoration:none;">{{ .ConfirmationURL }}</a>
+                </p>
+              </td>
+            </tr>
+
+            <tr>
+              <td style="padding:16px 32px;background-color:#0A0D15;border-top:1px solid #1E293B;font-size:11px;color:#475569;text-align:center;">
+                Sent by ForgeUI &middot; Plan, build &amp; visually verify React UIs
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>

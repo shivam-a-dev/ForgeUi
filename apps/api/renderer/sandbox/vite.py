@@ -86,11 +86,12 @@ class ViteSandboxProvider(SandboxProvider):
     ) -> dict[str, Any]:
         from playwright.sync_api import sync_playwright
         from ..browser_agent import BrowserAgent
+        from ..browser_guard import acquire_playwright_slot
 
         if not self.preview_url:
             raise RuntimeError("ViteSandboxProvider must be started before running visual audit.")
 
-        with sync_playwright() as p:
+        with acquire_playwright_slot(f"vite-audit:{self.project_id[:8]}"), sync_playwright() as p:
             browser = p.chromium.launch(args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"])
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             agent = BrowserAgent(page, output_dir=self.output_dir, project_id=self.project_id)

@@ -3,6 +3,7 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { GraphUpdateEvent, ChatTurn, RouteOption } from '../lib/types';
 import { getProjectHistory, getGenerationStatus, restoreProjectVersion, prepareEditTurn } from '../lib/api';
+import { broadcastProjectEvent } from './useProjectCollaboration';
 import { useGenerationStore } from '../store/generationStore';
 import { streamService } from '../services/streamService';
 
@@ -232,6 +233,7 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
       queryClient.invalidateQueries({ queryKey: ['project-history', projectId] });
       queryClient.invalidateQueries({ queryKey: ['projects'] });
       queryClient.invalidateQueries({ queryKey: ['auth-profile'] });
+      void broadcastProjectEvent(projectId, 'generation_finished');
     }
     prevIsGenerating.current = isGenerating;
   }, [isGenerating, projectId, queryClient]);
@@ -419,8 +421,10 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
       setLocalSuggestions([]);
       setActiveTurnId(null); // Reset to view latest generation on new prompts
 
-      // Start the decoupled background stream
-      await streamService.startGeneration(targetProjectId, userRequest, filesForTurn, mode);
+      // Start the decoupled background stream & notify live collaborators immediately
+      const streamPromise = streamService.startGeneration(targetProjectId, userRequest, filesForTurn, mode);
+      void broadcastProjectEvent(targetProjectId, 'generation_started', { prompt: userRequest });
+      await streamPromise;
     },
     [projectId]
   );
@@ -447,7 +451,9 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
         };
       });
       // 2. Atomically replace the turn in Zustand and force-restart stream (zero empty-state flash to New Project)
-      await streamService.startGeneration(projectId, userPrompt, attachedFiles, mode, turnId, true);
+      const streamPromise = streamService.startGeneration(projectId, userPrompt, attachedFiles, mode, turnId, true);
+      void broadcastProjectEvent(projectId, 'generation_started', { prompt: userPrompt });
+      await streamPromise;
     },
     [projectId, isGenerating, queryClient]
   );
@@ -469,7 +475,9 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
       payload?: Record<string, any>
     ) => {
       if (!projectId) return;
-      await streamService.resumeGeneration(projectId, answer, action, category, payload);
+      const resumePromise = streamService.resumeGeneration(projectId, answer, action, category, payload);
+      void broadcastProjectEvent(projectId, 'generation_started', { prompt: answer });
+      await resumePromise;
     },
     [projectId]
   );
@@ -499,6 +507,13 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
           generatedDependencies: restored.generated_dependencies || {},
           routes: restored.routes || [],
           screenshotUrl: restored.screenshot_url ?? null,
+        });
+        void broadcastProjectEvent(projectId, 'version_restored', {
+          react_code: restored.react_code ?? null,
+          generated_files: restored.generated_files,
+          generated_dependencies: restored.generated_dependencies || {},
+          routes: restored.routes || [],
+          screenshot_url: restored.screenshot_url ?? null,
         });
       } catch (err) {
         console.error(`[useStreamGeneration] Failed to restore version for ${projectId}:`, err);
@@ -557,8 +572,10 @@ export function useStreamGeneration(projectId?: string, initialMessages?: any[])
         return;
       }
       setIsRestoring(false);
-      // Immediately send the edited prompt on top of the reverted state
-      await streamService.startGeneration(projectId, trimmed, attachedFiles, mode);
+      // Immediately send the edited prompt on top of the reverted state & sync collaborators
+      const streamPromise = streamService.startGeneration(projectId, trimmed, attachedFiles, mode);
+      void broadcastProjectEvent(projectId, 'generation_started', { prompt: trimmed });
+      await streamPromise;
     },
     [projectId, isGenerating, isRestoring, queryClient]
   );

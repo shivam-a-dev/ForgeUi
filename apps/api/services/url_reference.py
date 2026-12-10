@@ -231,6 +231,258 @@ def _format_design_tokens_summary(domain: str, tokens: dict, motion: dict | None
     return "\n".join(parts)
 
 
+def extract_dom_visual_language(page) -> dict:
+    """
+    Extracts live computed visual tokens, scroll/sticky telemetry, detected animation
+    libraries, and a compact sample of visible interactive selectors from a Playwright page.
+    Strictly visual/structural metadata — never scrapes full domain copy.
+    """
+    return page.evaluate(
+        """() => {
+            const rgbToHex = (raw) => {
+                if (!raw) return null;
+                const m = raw.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+                if (!m) return null;
+                if (m[4] !== undefined && parseFloat(m[4]) < 0.15) return null;
+                return '#' + [1, 2, 3]
+                    .map(i => parseInt(m[i], 10).toString(16).padStart(2, '0'))
+                    .join('')
+                    .toUpperCase();
+            };
+            const isDarkHex = (hex) => {
+                if (!hex) return false;
+                const r = parseInt(hex.slice(1, 3), 16);
+                const g = parseInt(hex.slice(3, 5), 16);
+                const b = parseInt(hex.slice(5, 7), 16);
+                return (0.299 * r + 0.587 * g + 0.114 * b) < 130;
+            };
+
+            const bodyStyle = window.getComputedStyle(document.body);
+            const htmlStyle = window.getComputedStyle(document.documentElement);
+            const bgHex = rgbToHex(bodyStyle.backgroundColor) || rgbToHex(htmlStyle.backgroundColor) || '#FFFFFF';
+            const textHex = rgbToHex(bodyStyle.color);
+            const bodyFont = (bodyStyle.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim();
+
+            const h1 = document.querySelector('h1, h2');
+            const h1Style = h1 ? window.getComputedStyle(h1) : null;
+            const headingFont = h1Style ? (h1Style.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim() : bodyFont;
+            const h1Size = h1Style ? h1Style.fontSize : null;
+            const h1Weight = h1Style ? h1Style.fontWeight : null;
+            const h1LetterSpacing = h1Style ? h1Style.letterSpacing : null;
+            const h1LineHeight = h1Style ? h1Style.lineHeight : null;
+
+            // Sample primary CTA button (visible button/link with saturated/filled background)
+            let primaryBtnBg = null, primaryBtnText = null, primaryBtnRadius = null;
+            for (const btn of document.querySelectorAll('button, a[class*="btn"], a[class*="button"], header a, main a')) {
+                const rect = btn.getBoundingClientRect();
+                if (rect.width < 60 || rect.height < 26 || rect.top > 900) continue;
+                const st = window.getComputedStyle(btn);
+                const bHex = rgbToHex(st.backgroundColor);
+                if (bHex && bHex !== bgHex) {
+                    primaryBtnBg = bHex;
+                    primaryBtnText = rgbToHex(st.color);
+                    primaryBtnRadius = st.borderRadius;
+                    break;
+                }
+            }
+
+            // Sample an elevated card surface & border
+            let cardHex = null, cardRadius = null, borderHex = null;
+            for (const el of document.querySelectorAll('section div, main article, main section > div > div')) {
+                const rect = el.getBoundingClientRect();
+                if (rect.width < 180 || rect.height < 90 || rect.width > 1100 || rect.top > 1400) continue;
+                const st = window.getComputedStyle(el);
+                const cHex = rgbToHex(st.backgroundColor);
+                const bdHex = rgbToHex(st.borderColor);
+                const hasBorder = parseFloat(st.borderWidth || '0') > 0 && bdHex;
+                const hasRadius = parseFloat(st.borderRadius || '0') >= 6;
+                if ((cHex && cHex !== bgHex) || (hasBorder && hasRadius)) {
+                    cardHex = cHex || cardHex;
+                    cardRadius = hasRadius ? st.borderRadius : cardRadius;
+                    borderHex = hasBorder ? bdHex : borderHex;
+                    if (cardHex && borderHex) break;
+                }
+            }
+
+            // Sample muted paragraph color
+            let mutedHex = null;
+            for (const p of document.querySelectorAll('main p, section p')) {
+                const rect = p.getBoundingClientRect();
+                if (rect.width < 120 || rect.top > 1000) continue;
+                const pHex = rgbToHex(window.getComputedStyle(p).color);
+                if (pHex && pHex !== textHex) {
+                    mutedHex = pHex;
+                    break;
+                }
+            }
+
+            const hasAside = Boolean(document.querySelector('aside, [class*="sidebar"]'));
+            const hasHeader = Boolean(document.querySelector('header, nav'));
+            const navStyle = hasAside ? 'Left sidebar navigation shell' : (hasHeader ? 'Top horizontal navigation bar' : 'Minimal frameless layout');
+
+            // Scroll runway & sticky/animation diagnostics
+            const vh = window.innerHeight || 800;
+            const sh = Math.max(document.documentElement.scrollHeight || 0, document.body.scrollHeight || 0);
+            let stickyCount = 0;
+            for (const el of Array.from(document.querySelectorAll('section, div, header, aside')).slice(0, 450)) {
+                const pos = window.getComputedStyle(el).position;
+                if (pos === 'sticky') stickyCount++;
+            }
+            const detectedLibs = [];
+            if (window.gsap || document.querySelector('.pin-spacer')) detectedLibs.push('GSAP/ScrollTrigger');
+            if (document.documentElement.classList.contains('lenis') || window.Lenis) detectedLibs.push('Lenis');
+            if (document.querySelector('[data-framer-appear-id], [style*="will-change: transform"]')) detectedLibs.push('Framer/Transform');
+            if (document.querySelector('canvas')) detectedLibs.push('Canvas/WebGL');
+
+            // Top visible interactive controls (helps agent know clickable selectors)
+            const interactive = [];
+            const seenTxt = new Set();
+            for (const el of document.querySelectorAll('header a, header button, nav a, nav button, main button, [role="tab"]')) {
+                const r = el.getBoundingClientRect();
+                if (r.width < 20 || r.height < 16 || r.top < -20 || r.top > 1200) continue;
+                const label = (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 36);
+                if (!label || seenTxt.has(label.toLowerCase())) continue;
+                seenTxt.add(label.toLowerCase());
+                interactive.push({ tag: el.tagName.toLowerCase(), text: label });
+                if (interactive.length >= 12) break;
+            }
+
+            return {
+                surface_mode: isDarkHex(bgHex) ? 'Dark theme' : 'Light theme',
+                bg_hex: bgHex,
+                card_hex: cardHex,
+                text_hex: textHex,
+                muted_text_hex: mutedHex,
+                primary_btn_bg: primaryBtnBg,
+                primary_btn_text: primaryBtnText,
+                primary_btn_radius: primaryBtnRadius,
+                card_radius: cardRadius,
+                border_hex: borderHex,
+                heading_font: headingFont,
+                body_font: bodyFont,
+                h1_size: h1Size,
+                h1_weight: h1Weight,
+                h1_letter_spacing: h1LetterSpacing,
+                h1_line_height: h1LineHeight,
+                nav_style: navStyle,
+                scroll_height: sh,
+                viewport_height: vh,
+                page_height_ratio: Number((sh / Math.max(1, vh)).toFixed(2)),
+                sticky_count: stickyCount,
+                detected_animation_libs: detectedLibs,
+                interactive_sample: interactive,
+            };
+        }"""
+    )
+
+
+_extract_dom_visual_language = extract_dom_visual_language
+
+
+def check_page_access_gate(page, http_status: int, orig_was_login: bool, domain: str, url: str) -> dict | None:
+    """
+    Returns an error/blocked dict if the navigated page hit an HTTP auth/error status,
+    an anti-bot/CAPTCHA challenge, a login wall, or rendered empty. Returns None if readable.
+    Never attempts to bypass any gate.
+    """
+    final_url = page.url or url
+    final_path = (urlparse(final_url).path or "").lower()
+
+    if http_status in (401, 403):
+        return {
+            "status": "blocked",
+            "url": url,
+            "domain": domain,
+            "reason_code": "http_auth",
+            "user_message": (
+                f"Couldn't read the design from {domain} because the site requires login or blocked automated access (HTTP {http_status}). "
+                f"Please attach a screenshot of the page instead."
+            ),
+        }
+    if http_status >= 400:
+        return {
+            "status": "error",
+            "url": url,
+            "domain": domain,
+            "reason_code": f"http_{http_status}",
+            "user_message": (
+                f"Couldn't read the design from {domain} (HTTP {http_status}). "
+                f"Please check the link or attach a screenshot of the page instead."
+            ),
+        }
+
+    gate_check = page.evaluate(
+        """() => {
+            const title = (document.title || '').trim();
+            const bodyText = (document.body ? document.body.innerText : '') || '';
+            const trimmed = bodyText.replace(/\\s+/g, ' ').trim();
+            const htmlSnippet = (document.documentElement ? document.documentElement.innerHTML : '').slice(0, 6000).toLowerCase();
+            const passwordInputs = document.querySelectorAll('input[type="password"]').length;
+            const visibleHeadings = Array.from(document.querySelectorAll('h1, h2'))
+                .slice(0, 5)
+                .map(h => (h.innerText || '').trim().toLowerCase());
+            return {
+                title,
+                textLen: trimmed.length,
+                textLower: trimmed.slice(0, 2000).toLowerCase(),
+                htmlSnippet,
+                passwordInputs,
+                visibleHeadings,
+            };
+        }"""
+    )
+
+    combined_gate_str = (
+        f"{gate_check.get('title', '').lower()} "
+        f"{gate_check.get('textLower', '')} "
+        f"{gate_check.get('htmlSnippet', '')}"
+    )
+
+    if any(pat in combined_gate_str for pat in _BOT_CHALLENGE_PATTERNS):
+        return {
+            "status": "blocked",
+            "url": url,
+            "domain": domain,
+            "reason_code": "bot_protection",
+            "user_message": (
+                f"Couldn't read the design from {domain} because it is protected by a human-verification / anti-bot check. "
+                f"Please attach a screenshot of the page instead."
+            ),
+        }
+
+    redirected_to_login = (not orig_was_login) and any(h in final_path for h in _LOGIN_PATH_HINTS)
+    headings_str = " ".join(gate_check.get("visibleHeadings") or [])
+    auth_heading = any(k in headings_str for k in ("sign in", "log in", "login", "welcome back", "enter your password"))
+    password_gate = (gate_check.get("passwordInputs", 0) > 0) and (
+        gate_check.get("textLen", 0) < 1200 or auth_heading
+    )
+    if redirected_to_login or password_gate:
+        return {
+            "status": "blocked",
+            "url": url,
+            "domain": domain,
+            "reason_code": "login_required",
+            "user_message": (
+                f"Couldn't read the design from {domain} because the page requires logging in. "
+                f"Please attach a screenshot of the page instead."
+            ),
+        }
+
+    if gate_check.get("textLen", 0) < 30:
+        return {
+            "status": "error",
+            "url": url,
+            "domain": domain,
+            "reason_code": "empty_page",
+            "user_message": (
+                f"Couldn't read a visible design from {domain} (the page rendered empty or requires login/scripts). "
+                f"Please attach a screenshot of the page instead."
+            ),
+        }
+
+    return None
+
+
 def capture_url_design_reference(
     url: str,
     timeout_ms: int = 20000,
@@ -258,7 +510,8 @@ def capture_url_design_reference(
     orig_was_login = any(h in orig_path for h in _LOGIN_PATH_HINTS)
 
     try:
-        with sync_playwright() as p:
+        from renderer.browser_guard import acquire_playwright_slot
+        with acquire_playwright_slot(f"url-ref:{domain[:20]}"), sync_playwright() as p:
             browser = p.chromium.launch(
                 headless=True,
                 args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
@@ -412,106 +665,7 @@ def capture_url_design_reference(
                 }
 
             # 3. Extract live computed design tokens from the DOM (visual language only)
-            tokens = page.evaluate(
-                """() => {
-                    const rgbToHex = (raw) => {
-                        if (!raw) return null;
-                        const m = raw.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
-                        if (!m) return null;
-                        if (m[4] !== undefined && parseFloat(m[4]) < 0.15) return null;
-                        return '#' + [1, 2, 3]
-                            .map(i => parseInt(m[i], 10).toString(16).padStart(2, '0'))
-                            .join('')
-                            .toUpperCase();
-                    };
-                    const isDarkHex = (hex) => {
-                        if (!hex) return false;
-                        const r = parseInt(hex.slice(1, 3), 16);
-                        const g = parseInt(hex.slice(3, 5), 16);
-                        const b = parseInt(hex.slice(5, 7), 16);
-                        return (0.299 * r + 0.587 * g + 0.114 * b) < 130;
-                    };
-
-                    const bodyStyle = window.getComputedStyle(document.body);
-                    const htmlStyle = window.getComputedStyle(document.documentElement);
-                    const bgHex = rgbToHex(bodyStyle.backgroundColor) || rgbToHex(htmlStyle.backgroundColor) || '#FFFFFF';
-                    const textHex = rgbToHex(bodyStyle.color);
-                    const bodyFont = (bodyStyle.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim();
-
-                    const h1 = document.querySelector('h1, h2');
-                    const h1Style = h1 ? window.getComputedStyle(h1) : null;
-                    const headingFont = h1Style ? (h1Style.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim() : bodyFont;
-                    const h1Size = h1Style ? h1Style.fontSize : null;
-                    const h1Weight = h1Style ? h1Style.fontWeight : null;
-
-                    // Sample primary CTA button (visible button/link with saturated/filled background)
-                    let primaryBtnBg = null, primaryBtnText = null, primaryBtnRadius = null;
-                    for (const btn of document.querySelectorAll('button, a[class*="btn"], a[class*="button"], header a, main a')) {
-                        const rect = btn.getBoundingClientRect();
-                        if (rect.width < 60 || rect.height < 26 || rect.top > 900) continue;
-                        const st = window.getComputedStyle(btn);
-                        const bHex = rgbToHex(st.backgroundColor);
-                        if (bHex && bHex !== bgHex) {
-                            primaryBtnBg = bHex;
-                            primaryBtnText = rgbToHex(st.color);
-                            primaryBtnRadius = st.borderRadius;
-                            break;
-                        }
-                    }
-
-                    // Sample an elevated card surface & border
-                    let cardHex = null, cardRadius = null, borderHex = null;
-                    for (const el of document.querySelectorAll('section div, main article, main section > div > div')) {
-                        const rect = el.getBoundingClientRect();
-                        if (rect.width < 180 || rect.height < 90 || rect.width > 1100 || rect.top > 1400) continue;
-                        const st = window.getComputedStyle(el);
-                        const cHex = rgbToHex(st.backgroundColor);
-                        const bdHex = rgbToHex(st.borderColor);
-                        const hasBorder = parseFloat(st.borderWidth || '0') > 0 && bdHex;
-                        const hasRadius = parseFloat(st.borderRadius || '0') >= 6;
-                        if ((cHex && cHex !== bgHex) || (hasBorder && hasRadius)) {
-                            cardHex = cHex || cardHex;
-                            cardRadius = hasRadius ? st.borderRadius : cardRadius;
-                            borderHex = hasBorder ? bdHex : borderHex;
-                            if (cardHex && borderHex) break;
-                        }
-                    }
-
-                    // Sample muted paragraph color
-                    let mutedHex = null;
-                    for (const p of document.querySelectorAll('main p, section p')) {
-                        const rect = p.getBoundingClientRect();
-                        if (rect.width < 120 || rect.top > 1000) continue;
-                        const pHex = rgbToHex(window.getComputedStyle(p).color);
-                        if (pHex && pHex !== textHex) {
-                            mutedHex = pHex;
-                            break;
-                        }
-                    }
-
-                    const hasAside = Boolean(document.querySelector('aside, [class*="sidebar"]'));
-                    const hasHeader = Boolean(document.querySelector('header, nav'));
-                    const navStyle = hasAside ? 'Left sidebar navigation shell' : (hasHeader ? 'Top horizontal navigation bar' : 'Minimal frameless layout');
-
-                    return {
-                        surface_mode: isDarkHex(bgHex) ? 'Dark theme' : 'Light theme',
-                        bg_hex: bgHex,
-                        card_hex: cardHex,
-                        text_hex: textHex,
-                        muted_text_hex: mutedHex,
-                        primary_btn_bg: primaryBtnBg,
-                        primary_btn_text: primaryBtnText,
-                        primary_btn_radius: primaryBtnRadius,
-                        card_radius: cardRadius,
-                        border_hex: borderHex,
-                        heading_font: headingFont,
-                        body_font: bodyFont,
-                        h1_size: h1Size,
-                        h1_weight: h1Weight,
-                        nav_style: navStyle,
-                    };
-                }"""
-            )
+            tokens = extract_dom_visual_language(page)
 
             screenshot_bytes = page.screenshot(type="png", full_page=False)
 

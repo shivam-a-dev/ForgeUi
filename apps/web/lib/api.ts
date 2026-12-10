@@ -1,4 +1,5 @@
 import { apiClient } from './apiClient';
+import { API_BASE } from './apiConfig';
 import { Project, ProjectHistory, ProjectFileDetail, ProjectCollection, RestoreVersionResponse, PrepareEditResponse } from './types';
 
 
@@ -329,4 +330,112 @@ export async function grantAdminProAccess(
       note: note?.trim() || undefined,
     }),
   });
+}
+
+// ── Project Sharing & Public Viewer APIs ─────────────────────────────
+
+export type CollaboratorRole = 'editor' | 'viewer';
+
+export interface ProjectCollaborator {
+  id: string;
+  user_id?: string | null;
+  email: string;
+  name: string;
+  avatar_url?: string | null;
+  role: CollaboratorRole;
+  pending: boolean;
+  created_at?: string | null;
+  email_sent?: boolean;
+  email_provider?: string | null;
+  email_error?: string | null;
+  invite_url?: string | null;
+}
+
+export interface ProjectShareSettings {
+  project_id: string;
+  title: string;
+  access_role: 'owner' | 'editor' | 'viewer';
+  owner: {
+    id: string;
+    name: string;
+    email: string;
+    avatar_url?: string | null;
+  };
+  public_share_enabled: boolean;
+  public_share_token: string | null;
+  collaborators: ProjectCollaborator[];
+}
+
+export interface PublicSharedProject {
+  project_id: string;
+  title: string;
+  owner_name: string;
+  routes: Array<{ path: string; label?: string }>;
+  has_preview: boolean;
+  bundle_id: string | null;
+  preview_path: string | null;
+  updated_at?: string | null;
+}
+
+export async function getProjectShareSettings(projectId: string): Promise<ProjectShareSettings> {
+  return await apiClient<ProjectShareSettings>(`/projects/${projectId}/share`);
+}
+
+export async function updatePublicShareSettings(
+  projectId: string,
+  enabled: boolean,
+  regenerateToken = false
+): Promise<ProjectShareSettings> {
+  return await apiClient<ProjectShareSettings>(`/projects/${projectId}/share/public`, {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled, regenerate_token: regenerateToken }),
+  });
+}
+
+export async function inviteProjectCollaborator(
+  projectId: string,
+  email: string,
+  role: CollaboratorRole
+): Promise<ProjectCollaborator> {
+  return await apiClient<ProjectCollaborator>(`/projects/${projectId}/share/collaborators`, {
+    method: 'POST',
+    body: JSON.stringify({ email: email.trim(), role }),
+  });
+}
+
+export async function updateProjectCollaboratorRole(
+  projectId: string,
+  collaboratorId: string,
+  role: CollaboratorRole
+): Promise<{ id: string; role: CollaboratorRole }> {
+  return await apiClient(`/projects/${projectId}/share/collaborators/${collaboratorId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ role }),
+  });
+}
+
+export async function removeProjectCollaborator(
+  projectId: string,
+  collaboratorId: string
+): Promise<{ removed: boolean; id: string }> {
+  return await apiClient(`/projects/${projectId}/share/collaborators/${collaboratorId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function getPublicSharedProject(shareToken: string): Promise<PublicSharedProject> {
+  const res = await fetch(`${API_BASE}/share/${encodeURIComponent(shareToken)}`, {
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    let detail = 'This shared link is unavailable or has been disabled.';
+    try {
+      const err = await res.json();
+      if (err?.detail) detail = String(err.detail);
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as PublicSharedProject;
 }

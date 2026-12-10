@@ -9,7 +9,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     PATH="/app/.venv/bin:/usr/local/bin:${PATH}" \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PLAYWRIGHT_MAX_CONCURRENCY=2 \
+    FORGE_AGENT_MODE=true
 
 WORKDIR /app
 

@@ -23,8 +23,14 @@ def summary_node(state: ForgeState) -> dict:
     critique = state.get("critique", {})
     is_approved = critique.get("is_approved", False) if isinstance(critique, dict) else False
     issues = critique.get("issues", []) if isinstance(critique, dict) else []
+    unresolved_issues = (
+        critique.get("unresolved_issues")
+        if isinstance(critique, dict) and critique.get("unresolved_issues") is not None
+        else (issues if not is_approved else [])
+    )
     render_error = state.get("render_error")
-    has_render_error = bool(render_error) or any(
+    has_empty_build = not bool(state.get("generated_files") or state.get("react_code"))
+    has_render_error = bool(render_error) or has_empty_build or any(
         term in str(iss).lower() for iss in issues for term in ["rendering error", "syntaxerror", "unexpected token", "unterminated", "compilation error"]
     )
 
@@ -44,11 +50,17 @@ def summary_node(state: ForgeState) -> dict:
     )
 
     if has_render_error:
-        first_err = render_error or (issues[0] if issues else "React syntax error")
-        summary_dict = {
-            "message": f"I attempted to update the application, but encountered a syntax or rendering issue during compilation: {first_err[:200]}. You can ask me to fix it or retry.",
-            "suggestions": ["Fix syntax error", "Retry generation", "Revert changes"]
-        }
+        if has_empty_build and not render_error:
+            summary_dict = {
+                "message": "The blueprint and brand assets were completed, but code generation did not finish saving source files. Click Retry or ask me to continue and I will resume directly from the build step.",
+                "suggestions": ["Retry generation", "Continue building from blueprint"]
+            }
+        else:
+            first_err = render_error or (issues[0] if issues else "React syntax error")
+            summary_dict = {
+                "message": f"I attempted to update the application, but encountered a syntax or rendering issue during compilation: {first_err[:200]}. You can ask me to fix it or retry.",
+                "suggestions": ["Fix syntax error", "Retry generation", "Revert changes"]
+            }
     else:
         try:
             if is_revision:
@@ -67,6 +79,11 @@ def summary_node(state: ForgeState) -> dict:
                     delta_summary_parts.append(f"Updated {', '.join(affected_files) if affected_files else 'components'} based on: {user_request}")
 
                 delta_summary_text = "\n".join(delta_summary_parts)
+                issues_for_summary = (
+                    ", ".join(str(x)[:200] for x in unresolved_issues[:3])
+                    if (not is_approved and unresolved_issues)
+                    else "None"
+                )
                 prompt = DELTA_SUMMARY_PROMPT.format(
                     user_request=user_request,
                     scope=scope,
@@ -74,15 +91,20 @@ def summary_node(state: ForgeState) -> dict:
                     delta_summary=delta_summary_text,
                     palette_theme=palette_theme,
                     is_approved=is_approved,
-                    issues=", ".join(issues) if issues else "None"
+                    issues=issues_for_summary,
                 )
             else:
+                issues_for_summary = (
+                    ", ".join(str(x)[:200] for x in unresolved_issues[:3])
+                    if (not is_approved and unresolved_issues)
+                    else "None"
+                )
                 prompt = SUMMARY_PROMPT.format(
                     user_request=user_request,
                     blueprint_summary=bp_summary,
                     palette_theme=palette_theme,
                     is_approved=is_approved,
-                    issues="None",
+                    issues=issues_for_summary,
                 )
             summary_res: SummaryOutput = summary_model.invoke(prompt)
             summary_dict = summary_res.model_dump()
@@ -94,10 +116,17 @@ def summary_node(state: ForgeState) -> dict:
                 else ["Add search functionality", "Enhance navigation flow", "Add interactive filters", "Switch to dark theme"]
             )
             if is_revision:
-                summary_dict = {
-                    "message": f"I've updated the interface to address: {user_request}. The changes have been verified in the live preview.",
-                    "suggestions": ["Refine spacing", "Test responsiveness", "Add secondary action"]
-                }
+                if is_approved or not unresolved_issues:
+                    summary_dict = {
+                        "message": f"I've updated the interface to address: {user_request}. The changes have been verified in the live preview.",
+                        "suggestions": ["Refine spacing", "Test responsiveness", "Add secondary action"]
+                    }
+                else:
+                    first_unres = str(unresolved_issues[0])[:160]
+                    summary_dict = {
+                        "message": f"I applied an update for '{user_request}', but couldn't visually confirm it resolved cleanly yet ({first_unres}). Please inspect the preview or ask me to retry with a different approach.",
+                        "suggestions": ["Retry the fix", "Adjust chart styling", "Inspect layout"]
+                    }
             elif is_approved:
                 summary_dict = {
                     "message": "I've generated the UI prototype based on your specifications and the Visual Critic approved it! You can test and inspect the layout in the preview on the right.",
@@ -152,13 +181,8 @@ def summary_node(state: ForgeState) -> dict:
 
         summary_dict["suggestions"] = cleaned_suggestions[:4]
 
-    # Clean up local temporary output directory after run completes
-    if os.path.exists("output"):
-        try:
-            shutil.rmtree("output", ignore_errors=True)
-            print("[summary_node] Cleaned up temporary local 'output/' directory")
-        except Exception as err:
-            print(f"[summary_node] Warning cleaning output directory: {err}")
+    # Note: Never delete a shared global 'output/' directory here (multi-user race condition).
+    # Per-run temp directories are cleaned up automatically by their owning context managers.
 
     # Surface any unreadable reference URL warnings (e.g., login wall, CAPTCHA, timeout) clearly in the chat reply
     url_warnings = [str(w).strip() for w in (state.get("url_reference_warnings") or []) if str(w).strip()]

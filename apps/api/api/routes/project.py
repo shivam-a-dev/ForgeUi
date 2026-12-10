@@ -99,14 +99,13 @@ async def update_project_title(
     request: ProjectUpdateRequest = Body(...),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    """Allows the frontend to manually rename the project."""
-    await assert_project_access(project_id, current_user)
+    """Allows the owner or an editor collaborator to rename the project."""
+    await assert_project_access(project_id, current_user, required_role="editor")
     try:
         response = (
             supabase.table("projects")
             .update({"title": request.title, "updated_at": "NOW()"})
             .eq("id", project_id)
-            .eq("owner_id", current_user.id)
             .execute()
         )
         if not response.data:
@@ -270,7 +269,53 @@ async def get_projects(
                 .order("created_at", desc=True)
                 .execute()
             )
-            all_projects = response.data or []
+            owned_projects = response.data or []
+            seen_ids = {p["id"] for p in owned_projects if p.get("id")}
+
+            # Also include projects shared with current_user as collaborator (editor/viewer)
+            shared_projects = []
+            try:
+                collab_ids: set[str] = set()
+                by_uid = (
+                    supabase.table("project_collaborators")
+                    .select("project_id")
+                    .eq("user_id", current_user.id)
+                    .execute()
+                )
+                for r in (by_uid.data or []):
+                    if r.get("project_id"):
+                        collab_ids.add(str(r["project_id"]))
+                if current_user.email:
+                    by_email = (
+                        supabase.table("project_collaborators")
+                        .select("id, project_id, user_id")
+                        .ilike("email", current_user.email.strip().lower())
+                        .execute()
+                    )
+                    for r in (by_email.data or []):
+                        if r.get("project_id"):
+                            collab_ids.add(str(r["project_id"]))
+                        if not r.get("user_id") and r.get("id"):
+                            try:
+                                supabase.table("project_collaborators").update(
+                                    {"user_id": current_user.id, "updated_at": "NOW()"}
+                                ).eq("id", r["id"]).execute()
+                            except Exception:
+                                pass
+                missing_ids = [pid for pid in collab_ids if pid not in seen_ids]
+                if missing_ids:
+                    sh_res = (
+                        supabase.table("projects")
+                        .select("*")
+                        .in_("id", missing_ids)
+                        .order("created_at", desc=True)
+                        .execute()
+                    )
+                    shared_projects = sh_res.data or []
+            except Exception as sh_err:
+                print(f"[get_projects] Shared projects lookup skipped: {sh_err}")
+
+            all_projects = owned_projects + shared_projects
 
             new_proj_ids = [p["id"] for p in all_projects if p.get("title") == "New Project" and p.get("id")]
             non_empty_titles: dict[str, str] = {}
@@ -347,8 +392,8 @@ async def delete_project(
     project_id: str,
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    """Deletes a project and its files."""
-    await assert_project_access(project_id, current_user)
+    """Deletes a project and its files (owner only)."""
+    await assert_project_access(project_id, current_user, required_role="owner")
     try:
         supabase.table("projects").delete().eq("id", project_id).eq("owner_id", current_user.id).execute()
         return {"message": "Project deleted successfully."}

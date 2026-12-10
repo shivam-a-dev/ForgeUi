@@ -188,11 +188,13 @@ def render_react_to_screenshot(
     Raises RuntimeError if the component fails to render (caught by
     graph.py's render_ui_node and fed into the repair loop).
     """
-    os.makedirs("output", exist_ok=True)
+    safe_pid = re.sub(r"[^a-zA-Z0-9_-]+", "", (project_id or "default"))[:24] or "default"
+    run_output_dir = os.path.join("output", safe_pid)
+    os.makedirs(run_output_dir, exist_ok=True)
     settings = get_settings()
 
     files = generated_files or {"src/App.tsx": react_code}
-    provider = get_sandbox_provider(project_id=project_id, output_dir="output")
+    provider = get_sandbox_provider(project_id=project_id, output_dir=run_output_dir)
 
     evidence = None
     vite_compile_error = None
@@ -241,7 +243,7 @@ def render_react_to_screenshot(
             print(f"[renderer] Primary sandbox reported harness/bundler failure: {evidence['render_error']}. Falling back to FallbackHtmlSandboxProvider...")
 
     if evidence is None or is_harness_failure:
-        fallback = FallbackHtmlSandboxProvider(project_id=project_id, output_dir="output")
+        fallback = FallbackHtmlSandboxProvider(project_id=project_id, output_dir=run_output_dir)
         try:
             with fallback as sandbox:
                 sandbox.write_files(files, generated_dependencies)
@@ -271,7 +273,7 @@ def render_react_to_screenshot(
 
     # ── 3. Upload to Supabase ─────────────────────────────────────
     signed_url = None
-    local_path = "output/screenshot.png"
+    local_path = os.path.join(run_output_dir, "screenshot.png")
     primary = evidence["screenshots"][0] if evidence.get("screenshots") else None
     if primary:
         local_path = primary["path"]

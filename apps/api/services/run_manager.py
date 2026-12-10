@@ -1,7 +1,9 @@
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import asyncio
 import base64
 import json
@@ -19,6 +21,18 @@ from utils.project_title import derive_fallback_title, extract_llm_text, is_plac
 
 settings = get_settings()
 supabase = create_client(settings.supabase_url, settings.supabase_secret_key.get_secret_value())
+
+
+def _cleanup_project_output_dir(project_id: str) -> None:
+    """Safely removes ONLY this project's isolated output/<safe_pid> directory (never global output/)."""
+    safe_pid = re.sub(r"[^a-zA-Z0-9_-]+", "", str(project_id or "default"))[:24] or "default"
+    project_output_dir = os.path.join("output", safe_pid)
+    if os.path.exists(project_output_dir):
+        try:
+            shutil.rmtree(project_output_dir, ignore_errors=True)
+            print(f"[RunManager] Cleaned up isolated '{project_output_dir}' directory for project {project_id}")
+        except Exception as clean_err:
+            print(f"[RunManager] Warning cleaning isolated output directory {project_output_dir}: {clean_err}")
 
 
 def _compress_image_for_vision(img_bytes: bytes, mime_type: str, max_dim: int = 1280) -> tuple[bytes, str]:
@@ -100,11 +114,18 @@ class ActiveRun:
     status: str = "working"  # "working" | "awaiting_input" | "completed" | "error" | "stopped"
     clarification: dict | None = None
     created_at: float = field(default_factory=time.time)
+    last_activity_at: float = field(default_factory=time.time)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
     completed_at: float | None = None
     final_react_code: str | None = None
     final_generated_files: dict | None = None
     final_generated_dependencies: dict | None = None
+    final_generated_assets: list[dict] = field(default_factory=list)
+    final_usage_stats: dict | None = None
     final_blueprint: dict | None = None
+    last_completed_stage: str = "none"  # "none" | "planned" | "assets_ready" | "built" | "verified"
+    failed_node: str | None = None
+    active_node: str | None = None
     final_routes: list[dict] = field(default_factory=list)
     final_screenshot_url: str | None = None
     final_render_error: str | None = None
@@ -133,6 +154,13 @@ class RunManager:
             return True
         return run.status == "working" and run.task is not None and not run.task.done()
 
+    def is_run_cancelled(self, project_id: str) -> bool:
+        """Thread-safe cooperative cancellation check polled by sync worker threads (e.g. builder_agent)."""
+        run = self._runs.get(project_id)
+        if not run:
+            return False
+        return run.cancel_event.is_set() or run.status in ("stopped", "error")
+
     async def stop_run(self, project_id: str) -> bool:
         """
         Immediately cancels an active generation run for a project.
@@ -142,6 +170,7 @@ class RunManager:
             if not run or not self.is_running(project_id):
                 return False
             run.status = "stopped"
+            run.cancel_event.set()
             if run.task and not run.task.done():
                 run.task.cancel()
             return True
@@ -172,6 +201,9 @@ class RunManager:
             run.final_routes = routes or []
             run.final_screenshot_url = screenshot_url
             run.final_render_error = None
+            run.last_completed_stage = "verified" if generated_files else "none"
+            run.failed_node = None
+            run.active_node = None
 
     def get_run_state(self, project_id: str) -> dict | None:
         run = self._runs.get(project_id)
@@ -351,6 +383,7 @@ class RunManager:
 
     def _broadcast(self, run: ActiveRun, sse_event: dict):
         """Append to buffer and push to all current listener queues."""
+        run.last_activity_at = time.time()
         run.events.append(sse_event)
         for q in list(run.listeners):
             try:
@@ -361,7 +394,10 @@ class RunManager:
     def broadcast_browser_frame(self, project_id: str, frame_b64: str, action: str | None = None):
         """Broadcast live CDP screencast frame to active listeners for a project."""
         run = self._runs.get(project_id)
-        if not run or not run.listeners:
+        if not run:
+            return
+        run.last_activity_at = time.time()
+        if not run.listeners:
             return
         sse_data = {
             "node": "render_ui",
@@ -385,7 +421,10 @@ class RunManager:
         if not project_id:
             return
         run = self._runs.get(project_id)
-        if not run or not run.listeners:
+        if not run:
+            return
+        run.last_activity_at = time.time()
+        if not run.listeners:
             return
         sse_event = {
             "event": "graph_update",
@@ -420,23 +459,37 @@ class RunManager:
         is_blocked = False
         blocked_reason = None
 
-        STEP_INACTIVITY_TIMEOUT_SECONDS = 300.0  # Fail cleanly if any single node produces nothing for 5 minutes
+        IDLE_INACTIVITY_TIMEOUT_SECONDS = 180.0  # Fail if zero progress/heartbeats for 3 minutes
+        MAX_NODE_WALL_SECONDS = 360.0            # Hard absolute ceiling for any single node (6 minutes)
 
         for attempt in range(max_connection_retries):
             try:
                 stream_iter = graph_app.astream(inputs, config, context=context, stream_mode="updates").__aiter__()
                 while True:
+                    node_wait_start = time.time()
+                    run.last_activity_at = node_wait_start
+                    next_task = asyncio.create_task(stream_iter.__anext__())
                     try:
-                        event = await asyncio.wait_for(
-                            stream_iter.__anext__(),
-                            timeout=STEP_INACTIVITY_TIMEOUT_SECONDS,
-                        )
+                        while not next_task.done():
+                            done, _ = await asyncio.wait({next_task}, timeout=10.0)
+                            if done:
+                                break
+                            now = time.time()
+                            idle_s = now - run.last_activity_at
+                            wall_s = now - node_wait_start
+                            if idle_s >= IDLE_INACTIVITY_TIMEOUT_SECONDS or wall_s >= MAX_NODE_WALL_SECONDS:
+                                run.cancel_event.set()
+                                next_task.cancel()
+                                raise TimeoutError(
+                                    "Generation timed out waiting for the AI model to respond. Please click Retry."
+                                )
+                        event = next_task.result()
                     except StopAsyncIteration:
                         break
-                    except asyncio.TimeoutError:
-                        raise TimeoutError(
-                            "Generation timed out waiting for the AI model to respond (5 min inactivity limit). Please click Retry."
-                        )
+                    except asyncio.CancelledError:
+                        run.cancel_event.set()
+                        next_task.cancel()
+                        raise
                     # 1. Handle LangGraph interrupt for human-in-the-loop clarification
                     if "__interrupt__" in event:
                         interrupt_tuple = event["__interrupt__"]
@@ -550,6 +603,8 @@ class RunManager:
                         elif node_name == "synthesize":
                             sse_data["message"] = "Blueprint synthesized."
                             sse_data["status"] = "completed"
+                            run.last_completed_stage = "planned"
+                            run.active_node = "generate_logo"
                             if node_output.get("blueprint"):
                                 run.final_blueprint = node_output.get("blueprint")
                             routes = node_output.get("routes") or (node_output.get("blueprint") or {}).get("routes")
@@ -561,19 +616,24 @@ class RunManager:
                             bp = node_output.get("blueprint") or {}
                             app_name = bp.get("app_name", "brand")
                             if logo_url:
-                                sse_data["message"] = f"Added an initials logo for {app_name}."
+                                sse_data["message"] = f"Added brand logo & assets for {app_name}."
                             else:
                                 sse_data["message"] = f"Brand identity established for {app_name}."
                             sse_data["status"] = "completed"
+                            run.last_completed_stage = "assets_ready"
                             if node_output.get("blueprint"):
                                 run.final_blueprint = node_output.get("blueprint")
+                            if node_output.get("generated_assets"):
+                                run.final_generated_assets = list(node_output.get("generated_assets") or [])
                             completed_steps.append(sse_data)
                             self._broadcast(run, {"event": "graph_update", "data": json.dumps(sse_data)})
-                            # Immediately surface that codegen has started so UI doesn't look stuck on generate_logo
+                            # Immediately surface that codegen / builder_agent has started
+                            use_agent_mode = os.getenv("FORGE_AGENT_MODE", "true").strip().lower() not in ("0", "false", "no", "off")
+                            run.active_node = "builder_agent" if use_agent_mode else "generate_code"
                             codegen_start = {
-                                "node": "generate_code",
+                                "node": run.active_node,
                                 "status": "working",
-                                "message": "Generating multi-file React application...",
+                                "message": "Generating multi-page React application...",
                             }
                             self._broadcast(run, {"event": "graph_update", "data": json.dumps(codegen_start)})
                             continue
@@ -598,9 +658,12 @@ class RunManager:
                         elif node_name == "render_ui":
                             active_render_err = node_output.get("render_error")
                             run.final_render_error = active_render_err
+                            run.active_node = "visual_critic"
                             sse_data["message"] = "Render check detected runtime error; preparing repair." if active_render_err else "Screenshot captured."
                             sse_data["status"] = "completed"
                             url = node_output.get("screenshot_url") or node_output.get("screenshot_path")
+                            if node_output.get("screenshot_url"):
+                                run.final_screenshot_url = node_output.get("screenshot_url")
                             sse_data["screenshot_url"] = url
                         elif node_name == "syntax_fixer":
                             if node_output.get("generated_files"):
@@ -639,6 +702,15 @@ class RunManager:
                                 run.final_render_error = node_output.get("render_error")
                             stepper_msg = critique.get("stepper_message")
                             stepper_status = critique.get("stepper_status")
+                            if is_approved:
+                                run.last_completed_stage = "verified"
+                                run.failed_node = None
+                            elif node_status == "completed":
+                                if run.final_generated_files:
+                                    run.last_completed_stage = "built"
+                                    run.failed_node = None
+                                else:
+                                    run.failed_node = "builder_agent"
                             if stepper_msg:
                                 sse_data["message"] = stepper_msg
                                 sse_data["status"] = stepper_status or ("completed" if node_status == "completed" else "repairing")
@@ -651,6 +723,102 @@ class RunManager:
                             else:
                                 sse_data["message"] = "Refining visual layout and interactive details..."
                                 sse_data["status"] = "repairing"
+                                run.active_node = "builder_agent"
+                        elif node_name == "blueprint_setup":
+                            bp = node_output.get("blueprint") or {}
+                            app_name = bp.get("app_name") or "Application"
+                            sse_data["message"] = f"Architecture & brand identity ready for {app_name}."
+                            sse_data["status"] = "completed"
+                            if bp:
+                                run.final_blueprint = bp
+                            routes = bp.get("routes")
+                            if routes:
+                                run.final_routes = routes
+                                sse_data["routes"] = routes
+                            completed_steps.append(sse_data)
+                            self._broadcast(run, {"event": "graph_update", "data": json.dumps(sse_data)})
+                            self._broadcast(run, {
+                                "event": "graph_update",
+                                "data": json.dumps({
+                                    "node": "builder_agent",
+                                    "status": "working",
+                                    "message": "Building & verifying interface in live browser...",
+                                }),
+                            })
+                            continue
+                        elif node_name == "builder_agent":
+                            generated_files = node_output.get("generated_files") or {}
+                            file_count = len(generated_files)
+                            critique = node_output.get("critique") or {}
+                            summary_info = node_output.get("summary") or {}
+                            if node_output.get("blueprint"):
+                                run.final_blueprint = node_output.get("blueprint")
+                            routes = node_output.get("routes") or (node_output.get("blueprint") or {}).get("routes")
+                            if routes:
+                                run.final_routes = routes
+                                sse_data["routes"] = routes
+                            if node_output.get("generated_assets"):
+                                run.final_generated_assets = list(node_output.get("generated_assets") or [])
+                            if node_output.get("usage_stats"):
+                                new_u = dict(node_output.get("usage_stats") or {})
+                                if run.final_usage_stats:
+                                    prev_u = run.final_usage_stats
+                                    tot_in = int(prev_u.get("input_tokens") or 0) + int(new_u.get("input_tokens") or 0)
+                                    tot_cached = int(prev_u.get("cached_tokens") or 0) + int(new_u.get("cached_tokens") or 0)
+                                    run.final_usage_stats = {
+                                        "mode": prev_u.get("mode") or new_u.get("mode"),
+                                        "models_used": list(dict.fromkeys((prev_u.get("models_used") or []) + (new_u.get("models_used") or []))),
+                                        "turns": int(prev_u.get("turns") or 0) + int(new_u.get("turns") or 0),
+                                        "input_tokens": tot_in,
+                                        "cached_tokens": tot_cached,
+                                        "cache_creation_tokens": int(prev_u.get("cache_creation_tokens") or 0) + int(new_u.get("cache_creation_tokens") or 0),
+                                        "output_tokens": int(prev_u.get("output_tokens") or 0) + int(new_u.get("output_tokens") or 0),
+                                        "cache_hit_pct": round((tot_cached / tot_in) * 100.0, 1) if tot_in > 0 else 0.0,
+                                        "edit_exact": int(prev_u.get("edit_exact") or 0) + int(new_u.get("edit_exact") or 0),
+                                        "edit_whitespace_fallback": int(prev_u.get("edit_whitespace_fallback") or 0) + int(new_u.get("edit_whitespace_fallback") or 0),
+                                        "edit_miss": int(prev_u.get("edit_miss") or 0) + int(new_u.get("edit_miss") or 0),
+                                        "read_dedup_hits": int(prev_u.get("read_dedup_hits") or 0) + int(new_u.get("read_dedup_hits") or 0),
+                                        "duration_s": round(float(prev_u.get("duration_s") or 0) + float(new_u.get("duration_s") or 0), 2),
+                                        "per_turn": (prev_u.get("per_turn") or []) + (new_u.get("per_turn") or []),
+                                    }
+                                else:
+                                    run.final_usage_stats = new_u
+                            if generated_files:
+                                run.final_generated_files = generated_files
+                                run.final_react_code = node_output.get("react_code")
+                                run.final_generated_dependencies = node_output.get("generated_dependencies") or {}
+                                run.last_completed_stage = "built"
+                                run.failed_node = None
+                            else:
+                                run.failed_node = "builder_agent"
+                            run.final_render_error = node_output.get("render_error")
+                            if summary_info.get("message"):
+                                run.final_summary_msg = summary_info.get("message")
+                            if summary_info.get("suggestions"):
+                                run.final_suggestions = summary_info.get("suggestions") or []
+
+                            sse_data["message"] = critique.get("stepper_message") or (
+                                f"Built & compiled {file_count} files." if file_count > 0 else "Build incomplete — handing off for recovery."
+                            )
+                            sse_data["status"] = "completed" if file_count > 0 else "warning"
+                            sse_data["react_code"] = run.final_react_code
+                            sse_data["generated_files"] = run.final_generated_files or {}
+                            sse_data["generated_dependencies"] = run.final_generated_dependencies or {}
+                            if node_output.get("screenshot_url"):
+                                run.final_screenshot_url = node_output.get("screenshot_url")
+                                sse_data["screenshot_url"] = node_output.get("screenshot_url")
+                            completed_steps.append(sse_data)
+                            self._broadcast(run, {"event": "graph_update", "data": json.dumps(sse_data)})
+                            run.active_node = "render_ui"
+                            self._broadcast(run, {
+                                "event": "graph_update",
+                                "data": json.dumps({
+                                    "node": "render_ui",
+                                    "status": "working",
+                                    "message": "Running multi-route browser & adversarial visual critic audit...",
+                                }),
+                            })
+                            continue
                         elif node_name == "summary":
                             summary_info = node_output.get("summary", {})
                             run.final_summary_msg = summary_info.get("message", "Prototype complete.")
@@ -767,9 +935,11 @@ class RunManager:
                     "thread_id": thread_id,
                 }
             }
-            # Extract and download any attached image files for multimodal vision processing
+            # Extract and download any attached image files (for vision) and .txt/.md text attachments (e.g. pasted-text-*.txt)
             attached_images = []
+            attached_text_snippets = []
             image_extensions = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp')
+            text_extensions = ('.txt', '.md')
             for fname in (attached_files or []):
                 if fname.lower().endswith(image_extensions):
                     try:
@@ -801,107 +971,133 @@ class RunManager:
                                 print(f"[RunManager] Loaded attached image for multimodal vision: {fname} ({len(img_bytes)} bytes)")
                     except Exception as img_err:
                         print(f"[RunManager] Could not download image {fname} from storage: {img_err}")
+                elif fname.lower().endswith(text_extensions):
+                    try:
+                        file_path = f"projects/{project_id}/{fname}"
+                        txt_bytes = supabase.storage.from_(settings.supabase_bucket).download(file_path)
+                        if txt_bytes:
+                            decoded = txt_bytes.decode("utf-8", errors="replace").strip()
+                            if decoded:
+                                clipped = decoded[:16000]
+                                attached_text_snippets.append(f"--- Attached File: {fname} ---\n{clipped}")
+                                print(f"[RunManager] Inlined attached text file '{fname}' ({len(clipped)} chars) into prompt context.")
+                    except Exception as txt_err:
+                        print(f"[RunManager] Could not download text attachment {fname} from storage: {txt_err}")
 
-            # Capture any external design reference URLs mentioned in the prompt via headless Playwright
+            if attached_text_snippets:
+                joined_docs = "\n\n".join(attached_text_snippets)
+                user_prompt = f"{user_prompt}\n\n{joined_docs}" if user_prompt else joined_docs
+
+            # Capture any external design reference URLs mentioned in the prompt (or pasted .txt attachments) via headless Playwright
+            # NOTE: In unified ReAct agent mode (`FORGE_AGENT_MODE=true`), skip this legacy pre-capture so `builder_agent`
+            # drives its interactive `inspect_reference_url(actions=[...])` tool directly — avoiding duplicate Chromium
+            # launches, extra legacy vision LLM calls, and misleading static DOM tokens.
             url_reference_warnings: list[str] = []
             url_visual_languages: list[str] = []
             extracted_motion_ir: dict | None = None
-            try:
-                from services.url_reference import capture_url_design_reference, extract_reference_urls
+            agent_mode_enabled = os.getenv("FORGE_AGENT_MODE", "true").strip().lower() not in ("0", "false", "no", "off")
+            if not agent_mode_enabled:
+                try:
+                    from services.url_reference import capture_url_design_reference, extract_reference_urls
 
-                ref_urls = extract_reference_urls(raw_user_request)
-                req_lower_for_motion = (raw_user_request or "").lower()
-                wants_deep_motion_agent = bool(
-                    run.model_tier == "pro"
-                    and any(
-                        kw in req_lower_for_motion
-                        for kw in ("scroll", "animat", "motion", "choreograph", "parallax", "sticky", "pin", "clone", "exact", "match")
+                    url_scan_text = f"{raw_user_request}\n" + "\n".join(attached_text_snippets)
+                    ref_urls = extract_reference_urls(url_scan_text)
+                    req_lower_for_motion = url_scan_text.lower()
+                    wants_deep_motion_agent = bool(
+                        run.model_tier == "pro"
+                        and any(
+                            kw in req_lower_for_motion
+                            for kw in ("scroll", "animat", "motion", "choreograph", "parallax", "sticky", "pin", "clone", "exact", "match")
+                        )
                     )
-                )
-                for ref_url in ref_urls:
-                    self._broadcast(run, {
-                        "event": "graph_update",
-                        "data": json.dumps({
-                            "node": "url_reference",
-                            "status": "working",
-                            "message": (
-                                f"Running Pro Browser Motion Inspector on {ref_url}"
-                                if wants_deep_motion_agent
-                                else f"Inspecting design & scroll choreography from {ref_url}"
-                            ),
-                        }),
-                    })
-                    capture_res = await asyncio.to_thread(
-                        capture_url_design_reference,
-                        ref_url,
-                        22000,
-                        wants_deep_motion_agent,
-                    )
-                    if capture_res.get("status") == "ok" and capture_res.get("screenshot_bytes"):
-                        raw_png = capture_res["screenshot_bytes"]
-                        comp_bytes, comp_mime = _compress_image_for_vision(raw_png, "image/png")
-                        domain = capture_res.get("domain", "reference")
-                        attached_images.append({
-                            "filename": f"url-reference-{domain}.jpg",
-                            "b64": base64.b64encode(comp_bytes).decode("utf-8"),
-                            "mime_type": comp_mime,
-                            "source_url": ref_url,
-                            "is_url_reference": True,
+                    for ref_url in ref_urls:
+                        self._broadcast(run, {
+                            "event": "graph_update",
+                            "data": json.dumps({
+                                "node": "url_reference",
+                                "status": "working",
+                                "message": (
+                                    f"Running Pro Browser Motion Inspector on {ref_url}"
+                                    if wants_deep_motion_agent
+                                    else f"Inspecting design & scroll choreography from {ref_url}"
+                                ),
+                            }),
                         })
-                        # Attach 6-frame Scroll Filmstrip when scroll choreography is present
-                        sb_bytes = capture_res.get("storyboard_bytes")
-                        motion_prof = capture_res.get("motion_profile") or {}
-                        if capture_res.get("motion_ir") and not extracted_motion_ir:
-                            extracted_motion_ir = capture_res["motion_ir"]
-                        if sb_bytes and (motion_prof.get("has_scroll_choreography") or extracted_motion_ir):
+                        capture_res = await asyncio.to_thread(
+                            capture_url_design_reference,
+                            ref_url,
+                            22000,
+                            wants_deep_motion_agent,
+                        )
+                        if capture_res.get("status") == "ok" and capture_res.get("screenshot_bytes"):
+                            raw_png = capture_res["screenshot_bytes"]
+                            comp_bytes, comp_mime = _compress_image_for_vision(raw_png, "image/png")
+                            domain = capture_res.get("domain", "reference")
                             attached_images.append({
-                                "filename": f"url-scroll-storyboard-{domain}.jpg",
-                                "b64": base64.b64encode(sb_bytes).decode("utf-8"),
-                                "mime_type": "image/jpeg",
+                                "filename": f"url-reference-{domain}.jpg",
+                                "b64": base64.b64encode(comp_bytes).decode("utf-8"),
+                                "mime_type": comp_mime,
                                 "source_url": ref_url,
                                 "is_url_reference": True,
-                                "is_scroll_storyboard": True,
                             })
-                        if capture_res.get("reference_visual_language"):
-                            url_visual_languages.append(capture_res["reference_visual_language"])
-                        stage_cnt = len((extracted_motion_ir or {}).get("stages") or [])
-                        motion_tag = (
-                            f" + {stage_cnt}-stage MotionIR ({(extracted_motion_ir or {}).get('inspection_mode', 'dense')})"
-                            if stage_cnt > 0
-                            else ""
-                        )
-                        ok_evt = {
-                            "node": "url_reference",
-                            "status": "completed",
-                            "message": f"Captured design reference from {domain} (screenshot + live tokens{motion_tag}).",
-                        }
-                        self._broadcast(run, {"event": "graph_update", "data": json.dumps(ok_evt)})
-                        completed_steps.append(ok_evt)
-                        print(f"[RunManager] Captured URL design reference from {domain} ({len(comp_bytes)} bytes)")
-                    else:
-                        warn_msg = capture_res.get("user_message") or f"Couldn't read design reference from {ref_url}. Please attach a screenshot instead."
-                        url_reference_warnings.append(warn_msg)
-                        warn_evt = {
-                            "node": "url_reference",
-                            "status": "warning",
-                            "message": f"⚠️ {warn_msg}",
-                        }
-                        self._broadcast(run, {"event": "graph_update", "data": json.dumps(warn_evt)})
-                        completed_steps.append(warn_evt)
-                        print(f"[RunManager] URL design reference unavailable ({capture_res.get('reason_code')}): {warn_msg}")
-            except Exception as url_err:
-                print(f"[RunManager] Notice: URL design reference extraction skipped: {url_err}")
+                            # Attach 6-frame Scroll Filmstrip when scroll choreography is present
+                            sb_bytes = capture_res.get("storyboard_bytes")
+                            motion_prof = capture_res.get("motion_profile") or {}
+                            if capture_res.get("motion_ir") and not extracted_motion_ir:
+                                extracted_motion_ir = capture_res["motion_ir"]
+                            if sb_bytes and (motion_prof.get("has_scroll_choreography") or extracted_motion_ir):
+                                attached_images.append({
+                                    "filename": f"url-scroll-storyboard-{domain}.jpg",
+                                    "b64": base64.b64encode(sb_bytes).decode("utf-8"),
+                                    "mime_type": "image/jpeg",
+                                    "source_url": ref_url,
+                                    "is_url_reference": True,
+                                    "is_scroll_storyboard": True,
+                                })
+                            if capture_res.get("reference_visual_language"):
+                                url_visual_languages.append(capture_res["reference_visual_language"])
+                            stage_cnt = len((extracted_motion_ir or {}).get("stages") or [])
+                            motion_tag = (
+                                f" + {stage_cnt}-stage MotionIR ({(extracted_motion_ir or {}).get('inspection_mode', 'dense')})"
+                                if stage_cnt > 0
+                                else ""
+                            )
+                            ok_evt = {
+                                "node": "url_reference",
+                                "status": "completed",
+                                "message": f"Captured design reference from {domain} (screenshot + live tokens{motion_tag}).",
+                            }
+                            self._broadcast(run, {"event": "graph_update", "data": json.dumps(ok_evt)})
+                            completed_steps.append(ok_evt)
+                            print(f"[RunManager] Captured URL design reference from {domain} ({len(comp_bytes)} bytes)")
+                        else:
+                            warn_msg = capture_res.get("user_message") or f"Couldn't read design reference from {ref_url}. Please attach a screenshot instead."
+                            url_reference_warnings.append(warn_msg)
+                            warn_evt = {
+                                "node": "url_reference",
+                                "status": "warning",
+                                "message": f"⚠️ {warn_msg}",
+                            }
+                            self._broadcast(run, {"event": "graph_update", "data": json.dumps(warn_evt)})
+                            completed_steps.append(warn_evt)
+                            print(f"[RunManager] URL design reference unavailable ({capture_res.get('reason_code')}): {warn_msg}")
+                except Exception as url_err:
+                    print(f"[RunManager] Notice: URL design reference extraction skipped: {url_err}")
 
             merged_url_visual_lang = "\n\n".join(url_visual_languages) if url_visual_languages else None
 
-            # Retrieve previous code & multi-file state so follow-up modifications preserve canvas state
+            # Retrieve previous code, multi-file state & durable stage cursor so follow-ups and retries resume cleanly
             existing_code = run.final_react_code
             existing_files = run.final_generated_files
             existing_deps = run.final_generated_dependencies
+            existing_assets = list(run.final_generated_assets or [])
             existing_bp = run.final_blueprint
+            existing_last_stage: str | None = None
+            existing_failed_node: str | None = None
+            saw_latest_cursor = False
             was_reset_baseline = False
 
-            if not existing_code or not existing_files or not existing_bp:
+            if not existing_code or not existing_files or not existing_bp or not existing_assets or not saw_latest_cursor:
                 try:
                     prev_records = (
                         supabase.table("messages")
@@ -918,15 +1114,22 @@ class RunManager:
                             # Editing the initial v1 prompt starts fresh from scratch while keeping old turns in history
                             was_reset_baseline = True
                             break
+                        if not saw_latest_cursor:
+                            saw_latest_cursor = True
+                            if pm_meta.get("last_completed_stage"):
+                                existing_last_stage = pm_meta.get("last_completed_stage")
+                            existing_failed_node = pm_meta.get("failed_node")
                         if not existing_code and pm_meta.get("react_code"):
                             existing_code = pm_meta["react_code"]
                         if not existing_files and pm_meta.get("generated_files"):
                             existing_files = pm_meta["generated_files"]
                         if not existing_deps and pm_meta.get("generated_dependencies"):
                             existing_deps = pm_meta["generated_dependencies"]
+                        if not existing_assets and pm_meta.get("generated_assets"):
+                            existing_assets = list(pm_meta["generated_assets"])
                         if not existing_bp and pm_meta.get("blueprint"):
                             existing_bp = pm_meta["blueprint"]
-                        if existing_code and existing_files and existing_bp:
+                        if existing_code and existing_files and existing_bp and existing_assets and saw_latest_cursor:
                             break
                 except Exception as e:
                     print(f"[RunManager] Notice: Could not retrieve previous turn artifacts: {e}")
@@ -941,6 +1144,23 @@ class RunManager:
                 except Exception:
                     pass
 
+            if was_reset_baseline:
+                existing_last_stage = "none"
+                existing_failed_node = None
+            elif not existing_last_stage:
+                # Backward-compatible stage inference for older projects persisted before cursor tracking
+                if existing_files:
+                    existing_last_stage = "verified"
+                elif existing_bp and (existing_assets or (isinstance(existing_bp, dict) and existing_bp.get("logo_url"))):
+                    existing_last_stage = "assets_ready"
+                elif existing_bp:
+                    existing_last_stage = "planned"
+                else:
+                    existing_last_stage = "none"
+
+            run.last_completed_stage = existing_last_stage
+            run.failed_node = existing_failed_node
+
             if existing_bp and not run.final_blueprint:
                 run.final_blueprint = existing_bp
             if existing_files and not run.final_generated_files:
@@ -949,6 +1169,8 @@ class RunManager:
                 run.final_react_code = existing_code
             if existing_deps and not run.final_generated_dependencies:
                 run.final_generated_dependencies = existing_deps
+            if existing_assets and not run.final_generated_assets:
+                run.final_generated_assets = existing_assets
 
             # Regression-safe follow-up context:
             # - baseline_screenshot: last rendered screenshot of the current version (the critic's BEFORE image)
@@ -993,6 +1215,9 @@ class RunManager:
                 "react_code": existing_code,
                 "generated_files": existing_files,
                 "generated_dependencies": existing_deps or {},
+                "generated_assets": existing_assets or [],
+                "last_completed_stage": existing_last_stage,
+                "failed_node": existing_failed_node,
                 "preferred_theme": preferred_theme,
                 "include_theme_toggle": include_theme_toggle,
                 "baseline_screenshot": baseline_screenshot,
@@ -1106,6 +1331,10 @@ class RunManager:
                     "react_code": run.final_react_code,
                     "generated_files": run.final_generated_files,
                     "generated_dependencies": run.final_generated_dependencies,
+                    "generated_assets": run.final_generated_assets,
+                    "usage_stats": run.final_usage_stats,
+                    "last_completed_stage": run.last_completed_stage,
+                    "failed_node": run.failed_node,
                     "status": "completed",
                     "thread_id": thread_id,
                 }
@@ -1137,6 +1366,8 @@ class RunManager:
             print(f"[RunManager] Pipeline cancelled/stopped by user for project {project_id}")
             run.status = "stopped"
             run.completed_at = time.time()
+            stopped_failed_node = run.failed_node or run.active_node
+            run.failed_node = stopped_failed_node
             self._broadcast(run, {
                 "event": "stopped",
                 "data": json.dumps({"message": "Generation stopped by user."}),
@@ -1147,10 +1378,17 @@ class RunManager:
                     "suggestions": run.final_suggestions,
                     "steps": completed_steps,
                     "screenshot_url": run.final_screenshot_url,
+                    "blueprint": run.final_blueprint,
+                    "routes": run.final_routes or (run.final_blueprint.get("routes") if run.final_blueprint else []),
                     "react_code": run.final_react_code,
                     "generated_files": run.final_generated_files,
                     "generated_dependencies": run.final_generated_dependencies,
+                    "generated_assets": run.final_generated_assets,
+                    "usage_stats": run.final_usage_stats,
+                    "last_completed_stage": run.last_completed_stage,
+                    "failed_node": stopped_failed_node,
                     "status": "stopped",
+                    "thread_id": thread_id,
                 }
                 if turn_id:
                     stopped_meta["turn_id"] = turn_id
@@ -1177,7 +1415,7 @@ class RunManager:
                 for term in ["503", "unavailable", "high demand", "overloaded"]
             )
             display_error = (
-                "Gemini API rate limit reached. Google Free Tier requests are currently throttled. Please wait 30–60 seconds before retrying."
+                "Gemini API rate limit reached. Please wait 30–60 seconds before retrying."
                 if is_rate_limit
                 else (
                     "The AI model is temporarily experiencing high demand (503). Please click Retry in a few seconds."
@@ -1189,6 +1427,8 @@ class RunManager:
             run.status = "error"
             run.error_msg = display_error
             run.completed_at = time.time()
+            errored_failed_node = run.failed_node or run.active_node
+            run.failed_node = errored_failed_node
 
             # If connection dropped or failed, reset graph pool so subsequent runs reconnect
             if any(term in error_msg.lower() for term in ["closed the connection", "requested address", "timeout", "broken pipe", "terminat"]):
@@ -1199,14 +1439,25 @@ class RunManager:
                 except Exception as r_err:
                     print(f"[RunManager] Failed to reset graph pool: {r_err}")
 
-            # Record error in DB as an error turn (not a normal AI assistant response)
+            # Record error in DB as an error turn (preserving completed blueprint/assets/files & cursor for clean resume)
             try:
                 err_meta = {
                     "suggestions": [],
                     "steps": completed_steps,
+                    "screenshot_url": run.final_screenshot_url,
+                    "blueprint": run.final_blueprint,
+                    "routes": run.final_routes or (run.final_blueprint.get("routes") if run.final_blueprint else []),
+                    "react_code": run.final_react_code,
+                    "generated_files": run.final_generated_files,
+                    "generated_dependencies": run.final_generated_dependencies,
+                    "generated_assets": run.final_generated_assets,
+                    "usage_stats": run.final_usage_stats,
+                    "last_completed_stage": run.last_completed_stage,
+                    "failed_node": errored_failed_node,
                     "status": "rate_limited" if is_rate_limit else "error",
                     "error": display_error,
                     "is_rate_limit": is_rate_limit,
+                    "thread_id": thread_id,
                 }
                 if turn_id:
                     err_meta["turn_id"] = turn_id
@@ -1231,12 +1482,7 @@ class RunManager:
             self._broadcast(run, {"event": "error", "data": json.dumps({"message": display_error, "is_rate_limit": is_rate_limit})})
         finally:
             reset_model_tier(tier_token)
-            if os.path.exists("output"):
-                try:
-                    shutil.rmtree("output", ignore_errors=True)
-                    print(f"[RunManager] Cleaned up temporary local 'output/' directory for project {project_id}")
-                except Exception as clean_err:
-                    print(f"[RunManager] Warning cleaning output directory: {clean_err}")
+            _cleanup_project_output_dir(project_id)
 
     async def resume_run(
         self,
@@ -1410,6 +1656,10 @@ class RunManager:
                     "react_code": run.final_react_code,
                     "generated_files": run.final_generated_files,
                     "generated_dependencies": run.final_generated_dependencies,
+                    "generated_assets": run.final_generated_assets,
+                    "usage_stats": run.final_usage_stats,
+                    "last_completed_stage": run.last_completed_stage,
+                    "failed_node": run.failed_node,
                     "status": "completed",
                     "thread_id": thread_id,
                 }
@@ -1436,10 +1686,39 @@ class RunManager:
             print(f"[RunManager] Resumed pipeline stopped by user for project {project_id}")
             run.status = "stopped"
             run.completed_at = time.time()
+            stopped_failed_node = run.failed_node or run.active_node
+            run.failed_node = stopped_failed_node
             self._broadcast(run, {
                 "event": "stopped",
                 "data": json.dumps({"message": "Generation stopped by user."}),
             })
+            try:
+                stopped_meta = {
+                    "suggestions": run.final_suggestions,
+                    "steps": completed_steps,
+                    "screenshot_url": run.final_screenshot_url,
+                    "blueprint": run.final_blueprint,
+                    "routes": run.final_routes or (run.final_blueprint.get("routes") if run.final_blueprint else []),
+                    "react_code": run.final_react_code,
+                    "generated_files": run.final_generated_files,
+                    "generated_dependencies": run.final_generated_dependencies,
+                    "generated_assets": run.final_generated_assets,
+                    "usage_stats": run.final_usage_stats,
+                    "last_completed_stage": run.last_completed_stage,
+                    "failed_node": stopped_failed_node,
+                    "status": "stopped",
+                    "thread_id": thread_id,
+                }
+                if turn_id or run.turn_id:
+                    stopped_meta["turn_id"] = turn_id or run.turn_id
+                supabase.table("messages").insert({
+                    "project_id": project_id,
+                    "role": "assistant",
+                    "content": run.final_summary_msg or "Generation stopped by user.",
+                    "metadata": stopped_meta,
+                }).execute()
+            except Exception as db_err:
+                print(f"[RunManager] Failed to record resumed stopped message to DB: {db_err}")
             raise
 
         except Exception as e:
@@ -1448,6 +1727,8 @@ class RunManager:
             run.status = "error"
             run.error_msg = error_msg
             run.completed_at = time.time()
+            errored_failed_node = run.failed_node or run.active_node
+            run.failed_node = errored_failed_node
             self._broadcast(run, {
                 "event": "graph_update",
                 "data": json.dumps({"node": "error", "status": "error", "message": error_msg})
@@ -1459,6 +1740,17 @@ class RunManager:
                     "role": "assistant",
                     "content": f"Generation failed: {error_msg}",
                     "metadata": {
+                        "steps": completed_steps,
+                        "screenshot_url": run.final_screenshot_url,
+                        "blueprint": run.final_blueprint,
+                        "routes": run.final_routes or (run.final_blueprint.get("routes") if run.final_blueprint else []),
+                        "react_code": run.final_react_code,
+                        "generated_files": run.final_generated_files,
+                        "generated_dependencies": run.final_generated_dependencies,
+                        "generated_assets": run.final_generated_assets,
+                        "usage_stats": run.final_usage_stats,
+                        "last_completed_stage": run.last_completed_stage,
+                        "failed_node": errored_failed_node,
                         "status": "error",
                         "error": error_msg,
                         "thread_id": thread_id,
@@ -1469,6 +1761,7 @@ class RunManager:
                 print(f"[RunManager] Failed to record resume error to DB: {db_err}")
         finally:
             reset_model_tier(tier_token)
+            _cleanup_project_output_dir(project_id)
 
     async def subscribe(self, project_id: str) -> AsyncGenerator[dict, None]:
         """

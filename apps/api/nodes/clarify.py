@@ -36,28 +36,35 @@ def clarify_node(state: ForgeState) -> Command:
 
     # Direct Build mode: start building immediately without interrupting the user
     if state.get("mode") == "build":
-        print("[clarify_node] Build mode active — proceeding directly to router.")
-        return _handoff_to_router(user_request, list(state.get("clarifications") or []))
+        print("[clarify_node] Build mode active — handing off.")
+        return _handoff_next(user_request, list(state.get("clarifications") or []), state=state)
 
     has_existing_app = bool(
         existing_code
         or existing_files
-        or (existing_bp and isinstance(existing_bp, dict) and (existing_bp.get("product_summary") or existing_bp.get("pages")))
+        or (existing_bp and isinstance(existing_bp, dict) and (existing_bp.get("product_summary") or existing_bp.get("pages") or existing_bp.get("mvp_pages")))
+        or state.get("last_completed_stage") in ("planned", "assets_ready", "built", "verified")
     )
 
-    # Never interrupt follow-up edits on an existing app or requests with visual references
+    # Never interrupt follow-up edits on an existing app or requests with visual/URL references
     attached_images = state.get("attached_images") or []
-    if has_existing_app or attached_images:
-        print("[clarify_node] Existing app or visual reference attached — proceeding directly to router.")
-        return _handoff_to_router(user_request, list(state.get("clarifications") or []))
+    has_ref_url = False
+    try:
+        from services.url_reference import extract_reference_urls
+        has_ref_url = bool(extract_reference_urls(user_request))
+    except Exception:
+        has_ref_url = False
+    if has_existing_app or attached_images or has_ref_url:
+        print("[clarify_node] Existing app/stage or visual/URL reference attached — handing off.")
+        return _handoff_next(user_request, list(state.get("clarifications") or []), state=state)
 
     clarifications = list(state.get("clarifications") or [])
     round_count = len(clarifications)
 
     # 1. Check if maximum rounds reached
     if round_count >= MAX_CLARIFICATION_ROUNDS:
-        print(f"[clarify_node] Reached max clarification rounds ({MAX_CLARIFICATION_ROUNDS}). Proceeding to router.")
-        return _handoff_to_router(user_request, clarifications)
+        print(f"[clarify_node] Reached max clarification rounds ({MAX_CLARIFICATION_ROUNDS}). Handing off.")
+        return _handoff_next(user_request, clarifications, state=state)
 
     # 2. Build evaluation context
     history_text = "\n".join([
@@ -110,13 +117,13 @@ def clarify_node(state: ForgeState) -> Command:
                 {"role": "user", "content": eval_input},
             ])
     except Exception as eval_err:
-        print(f"[clarify_node] Warning: Scope evaluation failed ({eval_err}), proceeding directly to router.")
-        return _handoff_to_router(user_request, clarifications)
+        print(f"[clarify_node] Warning: Scope evaluation failed ({eval_err}), handing off.")
+        return _handoff_next(user_request, clarifications, state=state)
 
-    # If scope is now clear or no question was returned, proceed to planning
+    # If scope is now clear or no question was returned, proceed to builder
     if evaluation.is_scope_clear or not evaluation.clarification_round:
-        print(f"[clarify_node] Scope is clear. Proceeding to router.")
-        return _handoff_to_router(user_request, clarifications)
+        print(f"[clarify_node] Scope is clear. Handing off.")
+        return _handoff_next(user_request, clarifications, state=state)
 
     # Quick pre-build design card (1 round max): hand off to clarify_input
     c_round = evaluation.clarification_round
@@ -174,8 +181,8 @@ def clarify_input_node(state: ForgeState) -> Command:
                 })
                 print(f"[clarify_input_node] User skipped — automatically applying #1 recommended design direction: {top_title}")
         else:
-            print("[clarify_input_node] User skipped clarification questions. Proceeding directly to router.")
-        return _handoff_to_router(user_request, clarifications)
+            print("[clarify_input_node] User skipped clarification questions. Handing off.")
+        return _handoff_next(user_request, clarifications, state=state)
 
     clarifications.append({
         "round": clarification_data.get("round", len(clarifications) + 1),
@@ -195,7 +202,13 @@ def clarify_input_node(state: ForgeState) -> Command:
     )
 
 
-def _handoff_to_router(user_request: str, clarifications: list[dict]) -> Command:
+def _handoff_next(
+    user_request: str,
+    clarifications: list[dict],
+    has_existing_files: bool = False,
+    state: ForgeState | None = None,
+) -> Command:
+    import os
     if clarifications:
         clarifications_summary = "; ".join([
             f"{c.get('category', 'spec')}: {c.get('answer')}"
@@ -205,13 +218,60 @@ def _handoff_to_router(user_request: str, clarifications: list[dict]) -> Command
     else:
         enriched_request = user_request
 
-    print(f"[clarify_node] Handing off to router with enriched request: {enriched_request[:120]}...")
+    st = state or {}
+    existing_files = st.get("generated_files") or {}
+    existing_bp = st.get("blueprint") if isinstance(st.get("blueprint"), dict) else {}
+    has_files = bool(existing_files) or has_existing_files
+    has_bp = bool(existing_bp and (existing_bp.get("app_name") or existing_bp.get("product_summary") or existing_bp.get("mvp_pages")))
+    has_logo = bool(existing_bp.get("logo_url") or st.get("logo_url"))
+    last_stage = (st.get("last_completed_stage") or "").strip().lower()
+    failed_node = (st.get("failed_node") or "").strip().lower()
+
+    use_unified_agent = (os.getenv("FORGE_AGENT_MODE", "true") or "true").strip().lower() not in ("0", "false", "no", "off")
+    resolved_scope = "scaffold"
+    if use_unified_agent:
+        # Durable stage-cursor routing (resumes from exact failed stage instead of wiping completed artifacts):
+        if has_files:
+            if failed_node == "render_ui" and last_stage == "built":
+                next_node = "render_ui"
+                resolved_scope = "patch"
+            else:
+                next_node = "builder_agent"
+                resolved_scope = "patch"
+        elif (failed_node == "builder_agent" or last_stage == "assets_ready") and has_bp:
+            # Blueprint + logo/assets already completed; resume directly at builder_agent without overwriting blueprint!
+            next_node = "builder_agent"
+            resolved_scope = "scaffold"
+        elif (failed_node == "generate_logo" or last_stage == "planned") and has_bp:
+            next_node = "generate_logo"
+            resolved_scope = "scaffold"
+        elif has_bp and has_logo:
+            next_node = "builder_agent"
+            resolved_scope = "scaffold"
+        elif has_bp:
+            next_node = "generate_logo"
+            resolved_scope = "scaffold"
+        else:
+            next_node = "planner"
+            resolved_scope = "scaffold"
+    else:
+        next_node = "router"
+
+    print(
+        f"[clarify_node] Handing off to {next_node} "
+        f"(agent_mode={use_unified_agent}, scope={resolved_scope}, last_stage={last_stage or 'none'}, "
+        f"failed_node={failed_node or 'none'}, has_files={has_files}, has_bp={has_bp}): {enriched_request[:120]}..."
+    )
+    update_payload = {
+        "sanitized_request": enriched_request,
+        "clarifications": clarifications,
+        "clarification_data": None,
+        "failed_node": None,
+        "status": "planning",
+    }
+    if use_unified_agent:
+        update_payload["scope"] = resolved_scope
     return Command(
-        goto="router",
-        update={
-            "sanitized_request": enriched_request,
-            "clarifications": clarifications,
-            "clarification_data": None,
-            "status": "planning",
-        }
+        goto=next_node,
+        update=update_payload,
     )

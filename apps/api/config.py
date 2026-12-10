@@ -39,6 +39,14 @@ class Settings(BaseSettings):
     fast_model_name: str | None = None   # e.g. "mistral-tiny", "gemini-flash-lite-latest", "gpt-4o-mini"
     anthropic_api_key: SecretStr | None = None
 
+    # Optional Branded Email Delivery (falls back to built-in Supabase Auth mailer if unset)
+    resend_api_key: SecretStr | None = None
+    email_from: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_user: str | None = None
+    smtp_pass: SecretStr | None = None
+
     @property
     def supabase_service_role_key(self) -> SecretStr:
         return self.supabase_secret_key

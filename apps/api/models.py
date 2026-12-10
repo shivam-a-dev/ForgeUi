@@ -157,8 +157,8 @@ def build_chat_model(
     clean_name = model_name.strip()
     clean_lower = clean_name.lower()
 
-    # 1. Anthropic Claude (Direct or OpenRouter)
-    if "claude" in clean_lower:
+    # 1. Anthropic Claude (Direct API; explicit `openrouter/...` goes straight to branch #3)
+    if "claude" in clean_lower and not clean_lower.startswith("openrouter/"):
         anthropic_key = (
             getattr(settings, "anthropic_api_key", None)
             and settings.anthropic_api_key.get_secret_value()
@@ -258,13 +258,22 @@ def build_chat_model(
 
     # 4. Google Gemini
     if "gemini" in clean_lower:
-        return ChatGoogleGenerativeAI(
+        g_kwargs: dict = dict(
             model=clean_name,
             api_key=settings.gemini_api_key.get_secret_value(),
             temperature=temperature,
             timeout=timeout,
-            max_retries=2,
+            max_retries=max_retries,
         )
+        if max_tokens is not None:
+            g_kwargs["max_output_tokens"] = max_tokens
+        # Cap reasoning/thinking tokens so agent loops stay fast and never burn 50k+ hidden thinking tokens
+        if any(tag in clean_lower for tag in ("gemini-4", "gemini-3")):
+            if "lite" not in clean_lower:
+                g_kwargs["thinking_level"] = (os.getenv("GEMINI_THINKING_LEVEL") or "low").strip().lower()
+        elif "gemini-2.5" in clean_lower and "lite" not in clean_lower:
+            g_kwargs["thinking_budget"] = int(os.getenv("GEMINI_THINKING_BUDGET") or "1024")
+        return ChatGoogleGenerativeAI(**g_kwargs)
 
     # 5. Mistral / Codestral
     if "mistral" in clean_lower or "codestral" in clean_lower:
@@ -313,7 +322,7 @@ free_nemotron_lightning = build_chat_model(
     max_tokens=8192,
 )
 free_gemini_lite = ChatGoogleGenerativeAI(
-    model="gemini-flash-lite-latest",
+    model="gemini-3.1-flash-lite",
     api_key=settings.gemini_api_key.get_secret_value(),
     timeout=25,
     max_retries=0,
@@ -361,23 +370,27 @@ fast_override = getattr(settings, "fast_model_name", None) or os.getenv("FAST_MO
 if fast_override:
     try:
         shared_fast_model = build_chat_model(fast_override, timeout=20, max_retries=0).with_fallbacks(
-            [free_nemotron_lightning, free_gemini_lite, or_deepseek_flash, or_gpt_luna]
+            [free_nemotron_lightning, free_gemini_lite]
         )
         print(f"[models] Custom fast model configured: {fast_override}")
     except Exception as e:
         print(f"[models] Error configuring custom fast model {fast_override}: {e}. Using default.")
-        shared_fast_model = free_nemotron_lightning.with_fallbacks([free_gemini_lite, or_deepseek_flash, or_gpt_luna])
+        shared_fast_model = free_nemotron_lightning.with_fallbacks([free_gemini_lite])
 else:
-    shared_fast_model = free_nemotron_lightning.with_fallbacks([free_gemini_lite, or_deepseek_flash, or_gpt_luna])
+    shared_fast_model = free_nemotron_lightning.with_fallbacks([free_gemini_lite])
 
 fast_model = TieredModelProxy(shared_fast_model, shared_fast_model, label="fast_model")
 
-# 2. Utility Reasoning Stack (syntax_fixer, ast_validator, qa_agent, content_inventory, micro-patches)
+# 2. Direct Paid Google AI Studio Shared Stack (zero OpenRouter dependency)
 gemini_primary = free_gemini_lite
 gemini_lite = free_gemini_lite
 
-shared_reasoning_candidates = list(openrouter_ranked_stack)
-shared_reasoning_model = or_deepseek_flash.with_fallbacks([or_glm_flash, or_gpt_luna])
+_gemini_38_shared = build_chat_model("gemini-3.8-flash", temperature=0.0, timeout=90, max_retries=0, max_tokens=16384)
+_gemini_4_shared = build_chat_model("gemini-4-hydrogen", temperature=0.0, timeout=90, max_retries=0, max_tokens=24576)
+direct_gemini_shared_stack = [_gemini_38_shared, _gemini_4_shared]
+
+shared_reasoning_candidates = list(direct_gemini_shared_stack)
+shared_reasoning_model = _gemini_38_shared.with_fallbacks([_gemini_4_shared])
 
 reasoning_model_candidates = TieredCandidateList(shared_reasoning_candidates, shared_reasoning_candidates)
 reasoning_model = TieredModelProxy(
@@ -387,8 +400,8 @@ reasoning_model = TieredModelProxy(
 )
 
 # 3. High-Quality Design & Blueprint Stack (planner, synthesize, visual_refiner)
-shared_design_candidates = list(openrouter_ranked_stack)
-shared_design_model = or_deepseek_flash.with_fallbacks([or_glm_flash, or_gpt_luna])
+shared_design_candidates = list(direct_gemini_shared_stack)
+shared_design_model = _gemini_38_shared.with_fallbacks([_gemini_4_shared])
 
 design_model_candidates = TieredCandidateList(shared_design_candidates, shared_design_candidates)
 design_model = TieredModelProxy(
@@ -397,59 +410,17 @@ design_model = TieredModelProxy(
     label="design_model",
 )
 
-# 4. Primary Codegen Stack (generate_code) — unified flagship OpenRouter stack + optional PRO_CODER_MODEL override
-coder_override = (getattr(settings, "coder_model", None) or os.getenv("CODER_MODEL") or "").strip()
-if coder_override:
-    try:
-        base_coder_primary = build_chat_model(
-            coder_override,
-            timeout=90,
-            max_retries=0,
-            max_tokens=32768,
-        )
-        primary_slug = coder_override.replace("openrouter/", "").strip().lower()
-        base_coder_fallbacks = [
-            m for m in openrouter_ranked_stack
-            if (getattr(m, "model_name", "") or "").strip().lower() != primary_slug
-        ]
-    except Exception as e:
-        print(f"[models] Failed to load custom coder {coder_override}: {e}. Using ranked OpenRouter stack.")
-        base_coder_primary = or_deepseek_flash
-        base_coder_fallbacks = [or_glm_flash, or_gpt_luna]
-else:
-    base_coder_primary = or_deepseek_flash
-    base_coder_fallbacks = [or_glm_flash, or_gpt_luna]
-
+# 4. Legacy Codegen Stack (generate_code fallback) — also wired to Paid Gemini
+base_coder_primary = _gemini_4_shared
+base_coder_fallbacks = [_gemini_38_shared]
 standard_coder_candidates = [base_coder_primary, *base_coder_fallbacks]
 standard_coder_model = base_coder_primary.with_fallbacks(base_coder_fallbacks)
-
-pro_coder_override = (getattr(settings, "pro_coder_model", None) or os.getenv("PRO_CODER_MODEL") or "").strip()
-if pro_coder_override:
-    try:
-        pro_coder_primary = build_chat_model(
-            pro_coder_override,
-            timeout=90,
-            max_retries=0,
-            max_tokens=32768,
-        )
-        pro_slug = pro_coder_override.replace("openrouter/", "").strip().lower()
-        pro_coder_fallbacks = [
-            m for m in standard_coder_candidates
-            if (getattr(m, "model_name", "") or "").strip().lower() != pro_slug
-        ]
-        pro_coder_candidates = [pro_coder_primary, *pro_coder_fallbacks]
-        pro_coder_model = pro_coder_primary.with_fallbacks(pro_coder_fallbacks)
-    except Exception as e:
-        print(f"[models] Failed to load PRO_CODER_MODEL {pro_coder_override}: {e}. Sharing standard flagship stack.")
-        pro_coder_candidates = list(standard_coder_candidates)
-        pro_coder_model = standard_coder_model
-else:
-    pro_coder_candidates = list(standard_coder_candidates)
-    pro_coder_model = standard_coder_model
+pro_coder_candidates = list(standard_coder_candidates)
+pro_coder_model = standard_coder_model
 
 print(
-    f"[models] Unified Flagship Stack Ready | Standard (3-build Beta): {getattr(base_coder_primary, 'model_name', 'deepseek-v4.1-flash')} "
-    f"| Pro (Unlimited): {getattr(pro_coder_candidates[0], 'model_name', 'deepseek-v4.1-flash')}"
+    "[models] Direct Paid Google AI Studio Stack Ready | "
+    "Design/Critic: gemini-3.8-flash | Builder/Coder: gemini-4-hydrogen"
 )
 
 coder_model_candidates = TieredCandidateList(standard_coder_candidates, pro_coder_candidates)
@@ -459,20 +430,81 @@ coder_model = TieredModelProxy(
     label="coder_model",
 )
 
+# 4b. Unified Multimodal Tool-Calling Builder Agent Stack (Direct Paid Google AI Studio)
+# Both Standard (3-build Beta quota) and Pro (Unlimited) receive the exact same flagship UI craft:
+#   Primary:   gemini-4-hydrogen (Gemini 4 workhorse: $1.50/$7.50 per 1M, ~$0.15 implicit cached, 1M ctx)
+#   Fallbacks: gemini-3.8-flash -> gemini-4-neon -> gemini-3.1-pro-preview-customtools
+# Optional env overrides: BUILDER_AGENT_MODEL (both tiers), PRO_AGENT_MODEL, STANDARD_AGENT_MODEL
+_shared_agent_override = (os.getenv("BUILDER_AGENT_MODEL") or "").strip()
+_pro_agent_slug = (
+    os.getenv("PRO_AGENT_MODEL")
+    or _shared_agent_override
+    or "gemini-4-hydrogen"
+).strip()
+_std_agent_slug = (
+    os.getenv("STANDARD_AGENT_MODEL")
+    or _shared_agent_override
+    or "gemini-4-hydrogen"
+).strip()
+
+_agent_pro_primary = build_chat_model(_pro_agent_slug, temperature=0.0, timeout=110, max_retries=0, max_tokens=40960)
+_agent_std_primary = (
+    _agent_pro_primary
+    if _std_agent_slug == _pro_agent_slug
+    else build_chat_model(_std_agent_slug, temperature=0.0, timeout=110, max_retries=0, max_tokens=40960)
+)
+_agent_gemini_38_flash_fb = build_chat_model("gemini-3.8-flash", temperature=0.0, timeout=110, max_retries=0, max_tokens=40960)
+_agent_gemini_4_neon_fb = build_chat_model("gemini-4-neon", temperature=0.0, timeout=110, max_retries=0, max_tokens=40960)
+_agent_gemini_31_pro_fb = build_chat_model("gemini-3.1-pro-preview-customtools", temperature=0.0, timeout=110, max_retries=0, max_tokens=40960)
+
+
+def _dedupe_candidates(items: list) -> list:
+    out, seen = [], set()
+    for m in items:
+        key = str(getattr(m, "model", getattr(m, "model_name", id(m))))
+        if key not in seen:
+            seen.add(key)
+            out.append(m)
+    return out
+
+
+builder_agent_pro_candidates = _dedupe_candidates([
+    _agent_pro_primary,
+    _agent_gemini_38_flash_fb,
+    _agent_gemini_4_neon_fb,
+    _agent_gemini_31_pro_fb,
+])
+builder_agent_std_candidates = _dedupe_candidates([
+    _agent_std_primary,
+    _agent_gemini_38_flash_fb,
+    _agent_gemini_4_neon_fb,
+    _agent_gemini_31_pro_fb,
+])
+builder_agent_candidates = TieredCandidateList(builder_agent_std_candidates, builder_agent_pro_candidates)
+builder_agent_model = TieredModelProxy(
+    builder_agent_std_candidates[0].with_fallbacks(builder_agent_std_candidates[1:]),
+    builder_agent_pro_candidates[0].with_fallbacks(builder_agent_pro_candidates[1:]),
+    label="builder_agent_model",
+)
+print(
+    f"[models] Unified Builder Agent Ready (Direct Google AI Studio) | "
+    f"Standard: {_std_agent_slug} | Pro: {_pro_agent_slug}"
+)
+
 svg_craft_model_candidates = TieredCandidateList(pro_svg_craft_candidates, pro_svg_craft_candidates)
 
-# 5. Vision Review & Multimodal Planning/Synthesis (visual_critic, multimodal planner/synthesize/router)
+# 5. Adversarial Vision Critic (visual_critic — Direct Paid Gemini 3.8 Flash -> Gemini 4 Hydrogen)
 critic_override = getattr(settings, "critic_model", None) or os.getenv("CRITIC_MODEL")
 if critic_override:
     try:
         custom_critic = build_chat_model(critic_override, timeout=90, max_retries=0, max_tokens=4096)
-        shared_critic_vision_model = custom_critic.with_fallbacks(openrouter_vision_stack)
+        shared_critic_vision_model = custom_critic.with_fallbacks(direct_gemini_shared_stack)
         print(f"[models] Custom critic vision model active: {critic_override}")
     except Exception as e:
-        print(f"[models] Failed to load custom critic {critic_override}: {e}. Using vision OpenRouter stack.")
-        shared_critic_vision_model = or_glm_flash.with_fallbacks([or_gpt_luna, or_deepseek_flash])
+        print(f"[models] Failed to load custom critic {critic_override}: {e}. Using direct Gemini vision stack.")
+        shared_critic_vision_model = _gemini_38_shared.with_fallbacks([_gemini_4_shared])
 else:
-    shared_critic_vision_model = or_glm_flash.with_fallbacks([or_gpt_luna, or_deepseek_flash])
+    shared_critic_vision_model = _gemini_38_shared.with_fallbacks([_gemini_4_shared])
 
 critic_vision_model = TieredModelProxy(
     shared_critic_vision_model,
@@ -480,8 +512,8 @@ critic_vision_model = TieredModelProxy(
     label="critic_vision_model",
 )
 
-# 6. Parallel Specialist Workers (Product / Research / Design)
-worker_model = free_nemotron_lightning.with_fallbacks([or_deepseek_flash, or_gpt_luna])
+# 6. Parallel Specialist Workers (Product / Research / Design — $0 Free Nemotron -> Gemini Flash Lite)
+worker_model = free_nemotron_lightning.with_fallbacks([free_gemini_lite])
 
 from openai import AsyncOpenAI
 from groq import AsyncGroq

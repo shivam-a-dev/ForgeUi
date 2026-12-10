@@ -85,9 +85,12 @@ def _identify_refinement_targets(
     affected_files: list[str] | None = None,
     is_redesign: bool = False,
     reference_visual_language: str | None = None,
+    is_surgical_patch: bool = False,
 ) -> list[str]:
     """
     Identifies which files should be modified to resolve the visual critique.
+    When `is_surgical_patch` is True, strictly stays inside the patch scope and
+    never fans out to unrelated shell/theme/App.tsx files.
     """
     if not generated_files:
         return []
@@ -109,32 +112,37 @@ def _identify_refinement_targets(
             targets.append(fpath)
 
     # 3. During reference redesigns or theme mismatches, include .tsx files still holding discordant surface classes
+    #    (NEVER fan out to unrelated theme files during a surgical patch!)
     combined_lower = combined_text.lower()
-    theme_or_redesign = is_redesign or any(
-        kw in combined_lower for kw in ["theme", "light", "dark", "pastel", "surface", "palette", "reference", "visual language"]
-    )
-    if theme_or_redesign:
-        ref_lower = (reference_visual_language or combined_text).lower()
-        wants_light = any(k in ref_lower for k in ["light", "white", "pastel", "lilac", "lavender", "cream", "#f", "#e"])
-        wants_dark = any(k in ref_lower for k in ["dark", "obsidian", "midnight", "charcoal", "#0", "#1"]) and not wants_light
-        for fpath, code in generated_files.items():
-            if not fpath.endswith((".tsx", ".jsx")) or fpath in targets or not isinstance(code, str):
-                continue
-            if wants_light and any(dc in code for dc in ["bg-slate-950", "bg-zinc-950", "bg-slate-900", "bg-[#0"]):
-                targets.append(fpath)
-            elif wants_dark and any(lc in code for lc in ["bg-white", "bg-slate-50", "bg-[#f", "bg-[#F"]):
-                targets.append(fpath)
+    if not is_surgical_patch:
+        theme_or_redesign = is_redesign or any(
+            kw in combined_lower for kw in ["theme", "light", "dark", "pastel", "surface", "palette", "reference", "visual language"]
+        )
+        if theme_or_redesign:
+            ref_lower = (reference_visual_language or combined_text).lower()
+            wants_light = any(k in ref_lower for k in ["light", "white", "pastel", "lilac", "lavender", "cream", "#f", "#e"])
+            wants_dark = any(k in ref_lower for k in ["dark", "obsidian", "midnight", "charcoal", "#0", "#1"]) and not wants_light
+            for fpath, code in generated_files.items():
+                if not fpath.endswith((".tsx", ".jsx")) or fpath in targets or not isinstance(code, str):
+                    continue
+                if wants_light and any(dc in code for dc in ["bg-slate-950", "bg-zinc-950", "bg-slate-900", "bg-[#0"]):
+                    targets.append(fpath)
+                elif wants_dark and any(lc in code for lc in ["bg-white", "bg-slate-50", "bg-[#f", "bg-[#F"]):
+                    targets.append(fpath)
 
-    # 4. Use affected_files if still empty
-    if not targets and affected_files:
+    # 4. Use affected_files if still empty (or include them on surgical patches)
+    if affected_files and (not targets or is_surgical_patch):
         for fpath in affected_files:
-            if fpath in generated_files and fpath.endswith((".tsx", ".jsx")):
+            if fpath in generated_files and fpath not in targets:
                 targets.append(fpath)
 
     # 5. If mobile, theme, completeness, animation, or global layout issue, ensure App.tsx and shell components are included
-    if not targets or any(
-        kw in combined_lower
-        for kw in ["theme", "mobile", "layout", "drawer", "overflow", "sidebar", "navbar", "header", "missing", "stub", "section", "animation", "motion", "incomplete"]
+    #    (Skipped during surgical patches so we never touch unrelated shell/App files.)
+    if not is_surgical_patch and (
+        not targets or any(
+            kw in combined_lower
+            for kw in ["theme", "mobile", "layout", "drawer", "overflow", "sidebar", "navbar", "header", "missing", "stub", "section", "animation", "motion", "incomplete"]
+        )
     ):
         if "src/App.tsx" in generated_files and "src/App.tsx" not in targets:
             targets.append("src/App.tsx")
@@ -172,25 +180,48 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
     palette_theme = blueprint.get("palette_theme") or "Modern Responsive Theme"
     static_audit = state.get("static_audit") or {}
 
+    is_follow_up = bool(
+        state.get("delta_plan")
+        or state.get("scope") in ("patch", "evolve")
+        or state.get("mode") == "iterate"
+    )
+    is_redesign = bool(is_follow_up and state.get("image_intent") == "design_reference")
+    change_req = state.get("change_request") or {}
+    is_theme_change_turn = bool(
+        is_redesign
+        or change_req.get("affects_theme")
+        or change_req.get("intent_domain") == "theme_styling"
+    )
+    is_surgical_patch = bool(
+        state.get("scope") == "patch"
+        and generated_files
+        and not is_redesign
+        and not is_theme_change_turn
+    )
+    preservation_contract = state.get("preservation_contract") or {}
+    reference_visual_language = state.get("reference_visual_language")
+
     # ── Mode A: Targeted Missing-Page / Dead-Link Recovery (0 full rewrite!) ──
+    # NEVER run missing-page synthesis during a surgical patch — only on full/evolve builds.
     mvp_pages = blueprint.get("mvp_pages") or []
-    missing_from_audit = ((static_audit.get("mvp_coverage") or {}).get("missing_pages") or [])
-    missing_ticket_paths = {
-        t.get("file_path") for t in repair_tickets
-        if isinstance(t, dict) and t.get("ticket_type") == "missing_page" and t.get("file_path")
-    }
     pages_to_build = []
-    seen_build_paths: set[str] = set()
-    for mp in missing_from_audit:
-        fp = mp.get("file_path")
-        if fp and fp not in seen_build_paths:
-            pages_to_build.append(mp)
-            seen_build_paths.add(fp)
-    for mp in mvp_pages:
-        fp = mp.get("file_path")
-        if fp and fp in missing_ticket_paths and fp not in seen_build_paths:
-            pages_to_build.append(mp)
-            seen_build_paths.add(fp)
+    if not is_surgical_patch:
+        missing_from_audit = ((static_audit.get("mvp_coverage") or {}).get("missing_pages") or [])
+        missing_ticket_paths = {
+            t.get("file_path") for t in repair_tickets
+            if isinstance(t, dict) and t.get("ticket_type") == "missing_page" and t.get("file_path")
+        }
+        seen_build_paths: set[str] = set()
+        for mp in missing_from_audit:
+            fp = mp.get("file_path")
+            if fp and fp not in seen_build_paths:
+                pages_to_build.append(mp)
+                seen_build_paths.add(fp)
+        for mp in mvp_pages:
+            fp = mp.get("file_path")
+            if fp and fp in missing_ticket_paths and fp not in seen_build_paths:
+                pages_to_build.append(mp)
+                seen_build_paths.add(fp)
 
     if pages_to_build:
         from utils.phased_codegen import build_targeted_pages, synthesize_deterministic_app_tsx
@@ -212,14 +243,6 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
         except Exception as pb_err:
             print(f"[visual_refiner] Mode A targeted page build warning: {pb_err}")
 
-    is_follow_up = bool(
-        state.get("delta_plan")
-        or state.get("scope") in ("patch", "evolve")
-        or state.get("mode") == "iterate"
-    )
-    is_redesign = bool(is_follow_up and state.get("image_intent") == "design_reference")
-    reference_visual_language = state.get("reference_visual_language")
-
     # Prioritize exact file paths cited in structured Layer 3 RepairTickets
     ticket_targets = [
         t["file_path"] for t in repair_tickets
@@ -232,8 +255,31 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
         affected_files=state.get("affected_files"),
         is_redesign=is_redesign,
         reference_visual_language=reference_visual_language,
+        is_surgical_patch=is_surgical_patch,
     )
-    target_paths = list(dict.fromkeys(ticket_targets + inferred_targets))[:6]
+    allowed_patch_files: set[str] = set()
+    if is_surgical_patch:
+        contract_allowed = (
+            preservation_contract.get("allowed_to_modify")
+            if isinstance(preservation_contract, dict)
+            else None
+        ) or []
+        allowed_patch_files.update(fp for fp in contract_allowed if fp in generated_files)
+        allowed_patch_files.update(fp for fp in (state.get("affected_files") or []) if fp in generated_files)
+        allowed_patch_files.update(ticket_targets)
+        # If a chart/data token fix is needed, allow src/lib/data.ts when explicitly cited
+        if "src/lib/data.ts" in generated_files and (
+            "data.ts" in repair_instructions or "CHART_COLORS" in repair_instructions
+            or any("chart" in str(i).lower() for i in issues)
+        ):
+            allowed_patch_files.add("src/lib/data.ts")
+
+    raw_targets = list(dict.fromkeys(ticket_targets + inferred_targets))
+    if is_surgical_patch and allowed_patch_files:
+        scoped_targets = [fp for fp in raw_targets if fp in allowed_patch_files]
+        target_paths = (scoped_targets or list(allowed_patch_files))[:4]
+    else:
+        target_paths = raw_targets[:6]
 
     # Append structured per-file ticket details into repair_instructions for surgical clarity
     if repair_tickets:
@@ -267,6 +313,13 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
         .replace("{palette_theme}", palette_theme)
         .replace("{target_files_context}", target_files_str)
     )
+    if is_surgical_patch:
+        prompt += (
+            f"\n\nSTRICT SURGICAL PATCH MODE:\n"
+            f"Fix ONLY the specific issue requested by the user (`{user_request}`) inside the target file(s): {target_paths}.\n"
+            f"Do NOT rewrite unrelated sections, theme tokens, navigation shells, or mobile layouts that the user did not ask to modify.\n"
+            f"If editing chart or bar colors, NEVER pass bare `var(--chart-1)` into inline styles or Recharts props when `src/index.css` defines RGB triplets — ALWAYS use `rgb(var(--chart-1))` or explicit hex colors.\n"
+        )
 
     data_contract = extract_data_contract_context({
         fp: fc for fp, fc in generated_files.items() if fp not in target_paths
@@ -398,8 +451,17 @@ def visual_refiner_node(state: ForgeState, runtime: Runtime[ProjectContext] = No
         # Validate incoming files with TypeScript AST syntax validator
         syntax_errors = validate_ts_syntax(incoming_files)
         updated_files = dict(generated_files)
+        permitted_surgical_set = set(target_paths) | allowed_patch_files
 
         for fpath, fcode in incoming_files.items():
+            # SURGICAL SHIELD: On surgical patches, block unauthorized rewrites of untouched files
+            if is_surgical_patch and fpath in generated_files and fpath not in permitted_surgical_set:
+                print(
+                    f"[visual_refiner] SURGICAL SHIELD: Blocked unauthorized rewrite of untouched file '{fpath}' "
+                    f"(allowed: {sorted(permitted_surgical_set)})."
+                )
+                continue
+
             if fpath in syntax_errors:
                 print(f"[visual_refiner] Refined file '{fpath}' produced syntax error: {syntax_errors[fpath]}. Discarding bad file.")
                 continue

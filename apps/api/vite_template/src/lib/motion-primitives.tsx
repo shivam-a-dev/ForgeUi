@@ -203,8 +203,18 @@ export function MorphingPillNav({
   const [compact, setCompact] = useState(false);
 
   useEffect(() => {
+    let lastY = window.scrollY || 0;
     const update = () => {
-      setCompact(window.scrollY > thresholdPx);
+      const curY = window.scrollY || 0;
+      const delta = curY - lastY;
+      if (curY <= thresholdPx) {
+        setCompact(false);
+      } else if (delta > 6) {
+        setCompact(true);
+      } else if (delta < -10) {
+        setCompact(false);
+      }
+      lastY = curY;
     };
     update();
     window.addEventListener('scroll', update, { passive: true });
@@ -273,6 +283,8 @@ export interface PinnedHeroStageProps {
   pattern?: string;
 }
 
+const HeroRunwayContext = React.createContext<React.RefObject<HTMLElement> | null>(null);
+
 export function PinnedHeroStage({
   header,
   showcase,
@@ -300,13 +312,13 @@ export function PinnedHeroStage({
       });
 
       if (headerRef.current) {
-        tl.to(headerRef.current, { y: -42, opacity: 0.72, ease: 'none' }, 0);
+        tl.to(headerRef.current, { y: -96, opacity: 0.2, ease: 'none' }, 0);
       }
       if (frameRef.current) {
         tl.fromTo(
           frameRef.current,
-          { scale: initialScale, y: 24, borderRadius: '28px' },
-          { scale: 1.0, y: -12, borderRadius: '14px', ease: 'none' },
+          { scale: initialScale, y: 28, borderRadius: '28px' },
+          { scale: 1.06, y: -20, borderRadius: '14px', ease: 'none' },
           0
         );
       }
@@ -319,30 +331,36 @@ export function PinnedHeroStage({
   const resolvedAccents = typeof floatingAccents === 'boolean' ? null : renderSafeNode(floatingAccents);
 
   return (
-    <section
-      ref={runwayRef}
-      data-motion-stage="pinned_hero_expand"
-      style={{ minHeight: `${Math.max(150, runwayVh)}vh` }}
-      className={`relative w-full ${className}`}
-    >
-      <div className="sticky top-0 min-h-screen flex flex-col items-center justify-center px-4 sm:px-6 pt-24 pb-10">
-        {resolvedHeader && (
-          <div ref={headerRef} className="w-full max-w-4xl mx-auto text-center relative z-10 will-change-transform">
-            {resolvedHeader}
+    <HeroRunwayContext.Provider value={runwayRef}>
+      <section
+        ref={runwayRef}
+        data-motion-stage="pinned_hero_expand"
+        style={{ minHeight: `${Math.max(150, runwayVh)}vh` }}
+        className={`relative w-full ${className}`}
+      >
+        <div className="sticky top-0 min-h-screen flex flex-col items-center justify-center px-4 sm:px-6 pt-24 pb-10">
+          {resolvedHeader && (
+            <div ref={headerRef} className="w-full max-w-4xl mx-auto text-center relative z-10 will-change-transform">
+              {resolvedHeader}
+            </div>
+          )}
+          <div className="relative w-full max-w-6xl mx-auto mt-8">
+            <div
+              ref={frameRef}
+              data-motion-target="true"
+              className="relative z-10 w-full origin-center will-change-transform overflow-hidden"
+            >
+              {resolvedShowcase}
+            </div>
+            {resolvedAccents && (
+              <div className="pointer-events-none absolute inset-0 z-20 overflow-visible">
+                {resolvedAccents}
+              </div>
+            )}
           </div>
-        )}
-        <div className="relative w-full max-w-6xl mx-auto mt-8">
-          <div
-            ref={frameRef}
-            data-motion-target="true"
-            className="w-full origin-center will-change-transform overflow-hidden"
-          >
-            {resolvedShowcase}
-          </div>
-          {resolvedAccents}
         </div>
-      </div>
-    </section>
+      </section>
+    </HeroRunwayContext.Provider>
   );
 }
 
@@ -825,11 +843,11 @@ export function StickySplitNarrative({
     >
       <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-12 items-start">
         {resolvedVisual && (
-          <div className={`lg:col-span-5 lg:sticky lg:top-28 ${reverse ? 'lg:order-2' : ''}`}>
+          <div className={`lg:col-span-5 lg:sticky lg:top-28 pt-2 ${reverse ? 'lg:order-2' : ''}`}>
             {resolvedVisual}
           </div>
         )}
-        <div className={`${resolvedVisual ? 'lg:col-span-7' : 'lg:col-span-12'} space-y-8 ${reverse ? 'lg:order-1' : ''}`}>
+        <div className={`${resolvedVisual ? 'lg:col-span-7' : 'lg:col-span-12'} space-y-20 lg:space-y-32 pb-16 ${reverse ? 'lg:order-1' : ''}`}>
           {items.map((child, idx) => (
             <div
               key={idx}
@@ -866,9 +884,12 @@ export function ParallaxLayer({
   className = '',
 }: ParallaxLayerProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const heroRunwayRef = React.useContext(HeroRunwayContext);
 
   useEffect(() => {
     if (prefersReducedMotion() || !ref.current) return;
+    const triggerEl = heroRunwayRef?.current || ref.current;
+    const isInsideHeroRunway = Boolean(heroRunwayRef?.current);
     const ctx = gsap.context(() => {
       gsap.fromTo(
         ref.current,
@@ -879,23 +900,27 @@ export function ParallaxLayer({
           rotate: rotateDelta,
           ease: 'none',
           scrollTrigger: {
-            trigger: ref.current,
-            start: 'top bottom',
-            end: 'bottom top',
+            trigger: triggerEl,
+            start: isInsideHeroRunway ? 'top top' : 'top bottom',
+            end: isInsideHeroRunway ? 'bottom bottom' : 'bottom top',
             scrub,
           },
         }
       );
     }, ref);
     return () => ctx.revert();
-  }, [speedY, speedX, rotateDelta, scrub]);
+  }, [heroRunwayRef, speedY, speedX, rotateDelta, scrub]);
+
+  const hasInsetPos = /(?:^|\s)(?:-?(?:top|bottom|left|right|inset)-)/.test(className);
+  const hasExplicitPos = /(?:^|\s)(?:absolute|fixed|relative|sticky|static)(?:\s|$)/.test(className);
+  const autoPosClass = hasInsetPos && !hasExplicitPos ? 'absolute w-fit pointer-events-auto' : 'pointer-events-auto';
 
   return (
     <div
       ref={ref}
       data-motion-stage="parallax_float_layer"
       data-motion-target="true"
-      className={`will-change-transform ${className}`}
+      className={`will-change-transform ${autoPosClass} ${className}`}
     >
       {children}
     </div>

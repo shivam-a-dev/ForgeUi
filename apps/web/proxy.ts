@@ -30,6 +30,7 @@ export async function proxy(request: NextRequest) {
     pathname === '/' ||
     pathname.startsWith('/login') ||
     pathname.startsWith('/auth') ||
+    pathname.startsWith('/share') ||
     pathname.startsWith('/api/preview') ||
     pathname.startsWith('/preview-render')
 

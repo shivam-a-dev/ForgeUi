@@ -8,6 +8,7 @@ import { Tooltip } from '@/components/ui/tooltip';
 import { CommonLoader } from '@/components/ui/common-loader';
 import PreviewToolbar, { PreviewTab } from '@/components/preview/PreviewToolbar';
 import { LiveAgentViewer } from '@/components/preview/LiveAgentViewer';
+import { ProjectMemberView } from '@/hooks/useProjectCollaboration';
 
 // Dynamic imports — browser-only components
 const SandpackPreview = dynamic(
@@ -87,6 +88,8 @@ interface WorkspacePreviewPanelProps {
   browserStreamAction?: any;
   isGenerating: boolean;
   onAddFilesToChat: (filenames: string[]) => void;
+  collaborators?: ProjectMemberView[];
+  activeEditorName?: string | null;
 }
 
 export function WorkspacePreviewPanel({
@@ -121,6 +124,8 @@ export function WorkspacePreviewPanel({
   browserStreamAction,
   isGenerating,
   onAddFilesToChat,
+  collaborators,
+  activeEditorName,
 }: WorkspacePreviewPanelProps) {
   const activeVersion =
     activeTurnId && versions && versions.length > 0
@@ -140,6 +145,10 @@ export function WorkspacePreviewPanel({
     <div className="flex flex-col h-full w-full overflow-hidden bg-[#090B10] bg-drafting-grid relative">
       {/* Preview Header & Toolbar */}
       <PreviewToolbar
+        projectId={projectId}
+        projectTitle={displayTitle}
+        collaborators={collaborators}
+        activeEditorName={activeEditorName}
         activeTab={previewTab}
         onTabChange={onTabChange}
         viewMode={viewMode}

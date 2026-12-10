@@ -67,10 +67,11 @@ def generate_logo_node(state: ForgeState) -> dict:
 
     app_name = blueprint.get("app_name") or ""
     palette_theme = blueprint.get("palette_theme") or ""
-    logo_concept = blueprint.get("logo_concept") or ""
+    logo_concept = (blueprint.get("logo_concept") or "").strip()
     product_summary = blueprint.get("product_summary") or user_request
     meta = state.get("design_fork_metadata") or {}
-    image_prompt = (meta.get("image_prompt") or "").strip() or logo_concept or product_summary or user_request
+    # Only pass an explicit special logo instruction if the user/fork actually requested one
+    image_prompt = (meta.get("image_prompt") or "").strip() or None
     image_seed = meta.get("image_seed")
     chosen_logo_url = (meta.get("chosen_logo_url") or "").strip() or None
     reference_visual_language = state.get("reference_visual_language")

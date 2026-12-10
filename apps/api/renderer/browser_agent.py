@@ -757,7 +757,7 @@ class BrowserAgent:
         except Exception:
             pass
 
-        # 3. Check inside target frame (Sandpack preview iframe)
+        # 3. Check inside target frame (works for BOTH ViteSandbox main_frame AND Sandpack iframe!)
         target = self.get_target_frame()
         if target != self.page.main_frame:
             try:
@@ -767,25 +767,47 @@ class BrowserAgent:
             except Exception:
                 pass
 
-            try:
-                iframe_err = target.evaluate("""() => {
-                    const sp = document.querySelector('.sp-error, .sp-error-message, .sp-overlay, [class*="error-overlay"], [class*="error-boundary"]');
-                    if (sp && sp.innerText && sp.innerText.trim().length > 0) {
-                        return sp.innerText.trim();
+        try:
+            dom_err = target.evaluate("""() => {
+                const sp = document.querySelector('.sp-error, .sp-error-message, .sp-overlay, [class*="error-overlay"], [class*="error-boundary"]');
+                if (sp && sp.innerText && sp.innerText.trim().length > 0) {
+                    return sp.innerText.trim();
+                }
+                const bodyText = (document.body ? document.body.innerText : '').trim();
+                const lowerBody = bodyText.toLowerCase();
+                // Detect React ErrorBoundary fallback screens even when the app caught the exception internally
+                const hasBoundaryScreen = (
+                    (lowerBody.includes('something went wrong') && (lowerBody.includes('reload') || lowerBody.includes('unexpected error') || bodyText.length < 360)) ||
+                    lowerBody.includes('hit an unexpected error while rendering') ||
+                    lowerBody.includes('unexpected application error') ||
+                    lowerBody.includes('must be used inside') ||
+                    lowerBody.includes('must be used within')
+                );
+                if (hasBoundaryScreen) {
+                    return bodyText.substring(0, 400);
+                }
+                const errorHeadings = Array.from(document.querySelectorAll('h1, h2, h3, pre'));
+                for (const el of errorHeadings) {
+                    const txt = (el.innerText || '').trim();
+                    if (
+                        txt.includes('is not a function') ||
+                        txt.includes('Cannot read properties of undefined') ||
+                        txt.includes('Cannot read properties of null')
+                    ) {
+                        return txt.substring(0, 400);
                     }
-                    const errorHeadings = Array.from(document.querySelectorAll('h1, h2, h3, div, p, pre'));
-                    for (const el of errorHeadings) {
-                        const txt = (el.innerText || '').trim();
-                        if (txt.includes('Something went wrong') || txt.includes('is not a function') || txt.includes('Cannot read properties of undefined')) {
-                            return txt.substring(0, 400);
-                        }
-                    }
-                    return null;
-                }""")
-                if iframe_err:
-                    return str(iframe_err).strip()
-            except Exception:
-                pass
+                }
+                return null;
+            }""")
+            if dom_err:
+                # Enrich generic "Something went wrong" screen with the exact JS error from console if available
+                if "something went wrong" in str(dom_err).lower() and self.console_errors:
+                    for c_err in reversed(self.console_errors):
+                        if any(k in c_err.lower() for k in ("error:", "must be used", "render error", "typeerror", "referenceerror")):
+                            return f"{c_err[:350]}"
+                return str(dom_err).strip()
+        except Exception:
+            pass
 
         # 4. Check for uncaught Playwright page errors
         if getattr(self, "page_errors", None):
@@ -794,12 +816,27 @@ class BrowserAgent:
                     continue
                 return p_err
 
-        # 5. Check console errors for fatal JavaScript runtime exceptions
+        # 5. Check console errors for fatal JavaScript / React Context / ErrorBoundary runtime exceptions
         if self.console_errors:
             for c_err in reversed(self.console_errors):
                 lower_c = c_err.lower()
+                if any(ign in lower_c for ign in ["failed to load resource", "net::err", "favicon"]):
+                    continue
                 if any(k in lower_c for k in [
-                    "is not a function", "typeerror:", "referenceerror:", "uncaught", "something went wrong"
+                    "is not a function",
+                    "typeerror:",
+                    "referenceerror:",
+                    "syntaxerror:",
+                    "rangeerror:",
+                    "uncaught",
+                    "something went wrong",
+                    "must be used inside",
+                    "must be used within",
+                    "render error",
+                    "invalid hook call",
+                    "minified react error",
+                    "maximum update depth exceeded",
+                    "error: ",
                 ]):
                     return c_err
 
@@ -880,6 +917,58 @@ class BrowserAgent:
                 }
             });
             result.broken_images = brokenImages;
+
+            // Check for duplicate non-avatar card/feature images (e.g. same photo pasted across 3-4 sibling cards)
+            const duplicateImageIssues = [];
+            const largeImgEntries = [];
+            document.querySelectorAll('img').forEach(img => {
+                if (!img.complete || img.naturalWidth === 0 || !img.src) return;
+                const st = window.getComputedStyle(img);
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.15) return;
+                const r = img.getBoundingClientRect();
+                // Exclude small avatars, icons, and nav/header brand logos
+                if (r.width < 110 || r.height < 70) return;
+                const alt = (img.alt || '').toLowerCase();
+                const cls = (typeof img.className === 'string' ? img.className : '').toLowerCase();
+                if (alt.includes('logo') || cls.includes('logo') || img.closest('header, nav')) return;
+                if (cls.includes('rounded-full') && r.width <= 120 && r.height <= 120) return;
+                const normSrc = img.src.split('?')[0];
+                if (!normSrc || normSrc.startsWith('data:image/svg')) return;
+                largeImgEntries.push({ el: img, normSrc, alt: (img.alt || '').trim().slice(0, 40) });
+            });
+            const srcGroups = new Map();
+            for (const entry of largeImgEntries) {
+                if (!srcGroups.has(entry.normSrc)) srcGroups.set(entry.normSrc, []);
+                srcGroups.get(entry.normSrc).push(entry);
+            }
+            for (const [normSrc, group] of srcGroups.entries()) {
+                if (group.length >= 3) {
+                    const alts = group.map(g => g.alt || 'card').slice(0, 4).join(', ');
+                    duplicateImageIssues.push(
+                        `Exact same card/feature image repeated ${group.length}x across page (${alts}) — assign a unique manifest visual per card`
+                    );
+                } else if (group.length === 2) {
+                    // Check if the 2 identical images live in sibling cards of the same grid/flex row
+                    const a = group[0].el;
+                    const b = group[1].el;
+                    let sharedClose = false;
+                    let pa = a.parentElement;
+                    for (let depth = 0; depth < 4 && pa; depth++) {
+                        if (pa.contains(b)) {
+                            sharedClose = true;
+                            break;
+                        }
+                        pa = pa.parentElement;
+                    }
+                    if (sharedClose) {
+                        const alts = group.map(g => g.alt || 'card').join(', ');
+                        duplicateImageIssues.push(
+                            `Sibling cards reuse the exact same image (${alts}) — give each card its own unique manifest image`
+                        );
+                    }
+                }
+            }
+            result.duplicate_image_issues = duplicateImageIssues.slice(0, 4);
 
             // Check for broken or invisible brand logo emblems
             const brandSVGs = document.querySelectorAll(
@@ -1029,6 +1118,127 @@ class BrowserAgent:
             }
             result.duplicate_shell_issues = dupShellIssues;
 
+            // Deterministic Chart & Bar Visibility Audit:
+            // Catches (1) collapsed/transparent Recharts series, (2) invalid bare CSS var(--*) colors
+            // that resolved to transparent, and (3) custom HTML/CSS bar/funnel charts whose sized bars
+            // all rendered with rgba(0, 0, 0, 0) (completely invisible).
+            const chartIssues = [];
+            const isTransparentColor = (c) => {
+                if (!c) return true;
+                const low = c.trim().toLowerCase();
+                return low === 'none' || low === 'transparent' || low === 'rgba(0, 0, 0, 0)' || low === 'rgba(0,0,0,0)';
+            };
+
+            // (1) Recharts surfaces
+            document.querySelectorAll('.recharts-wrapper').forEach((wrap) => {
+                const st = window.getComputedStyle(wrap);
+                if (st.display === 'none' || st.visibility === 'hidden') return;
+                const r = wrap.getBoundingClientRect();
+                if (r.width < 10 || r.height < 10) {
+                    chartIssues.push(`Recharts container collapsed to ${Math.round(r.width)}x${Math.round(r.height)}px (set explicit numeric height on ResponsiveContainer)`);
+                    return;
+                }
+                const seriesNodes = Array.from(wrap.querySelectorAll(
+                    '.recharts-bar-rectangle path, .recharts-area-curve, .recharts-area-area, ' +
+                    '.recharts-line-curve, .recharts-pie-sector path, .recharts-funnel-trapezoid path, ' +
+                    '.recharts-scatter-symbol path, .recharts-radar-polygon path'
+                ));
+                if (seriesNodes.length > 0) {
+                    const anyVisible = seriesNodes.some((node) => {
+                        const nr = node.getBoundingClientRect();
+                        if (nr.width < 1 && nr.height < 1) return false;
+                        const ns = window.getComputedStyle(node);
+                        return !isTransparentColor(ns.fill) || !isTransparentColor(ns.stroke);
+                    });
+                    if (!anyVisible) {
+                        chartIssues.push(`Recharts chart (${seriesNodes.length} series shapes) rendered completely transparent/invisible — wrap RGB triplet CSS variables in rgb(var(--chart-1)) instead of bare var(--chart-1)`);
+                    }
+                }
+            });
+
+            // (2) Invalid bare `var(--...)` inline styles/fills that evaluated to transparent
+            const invalidBareVarTokens = new Set();
+            let invalidBareVarCount = 0;
+            const bareBgVarRe = /background(?:-color)?\s*:\s*var\(\s*(--[a-z0-9_-]+)\s*\)/i;
+            const bareSvgVarRe = /^(?:var\(\s*(--[a-z0-9_-]+)\s*\))$/i;
+            document.querySelectorAll('[style*="var(--"], svg [fill*="var(--"], svg [stroke*="var(--"]').forEach((el) => {
+                const r = el.getBoundingClientRect();
+                if (r.width < 6 || r.height < 6) return;
+                const cs = window.getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden') return;
+
+                const inlineStyle = el.getAttribute('style') || '';
+                const bgMatch = inlineStyle.match(bareBgVarRe);
+                if (bgMatch && isTransparentColor(cs.backgroundColor) && (!cs.backgroundImage || cs.backgroundImage === 'none')) {
+                    invalidBareVarCount++;
+                    invalidBareVarTokens.add(bgMatch[1]);
+                }
+
+                const fillAttr = (el.getAttribute('fill') || '').trim();
+                const fillMatch = fillAttr.match(bareSvgVarRe);
+                if (fillMatch && isTransparentColor(cs.fill)) {
+                    invalidBareVarCount++;
+                    invalidBareVarTokens.add(fillMatch[1]);
+                }
+                const strokeAttr = (el.getAttribute('stroke') || '').trim();
+                const strokeMatch = strokeAttr.match(bareSvgVarRe);
+                if (strokeMatch && isTransparentColor(cs.stroke)) {
+                    invalidBareVarCount++;
+                    invalidBareVarTokens.add(strokeMatch[1]);
+                }
+            });
+            if (invalidBareVarCount > 0) {
+                const tokenList = Array.from(invalidBareVarTokens).slice(0, 5).join(', ');
+                chartIssues.push(
+                    `${invalidBareVarCount} visible element(s) used invalid bare CSS var color (${tokenList}) that resolved to transparent — wrap RGB triplets as rgb(var(--...))`
+                );
+            }
+
+            // (3) Custom HTML/CSS bar & funnel charts whose sized bars all rendered transparent
+            const checkedGroups = new Set();
+            document.querySelectorAll('div').forEach((container) => {
+                if (container.children.length < 3 || container.children.length > 16) return;
+                if (checkedGroups.has(container)) return;
+                const barLeaves = [];
+                for (const child of Array.from(container.children)) {
+                    const candidates = Array.from(child.querySelectorAll('div')).filter((d) => {
+                        if (d.children.length > 0 || (d.innerText || '').trim().length > 0) return false;
+                        const s = (d.getAttribute('style') || '').toLowerCase();
+                        if (!s.includes('height')) return false;
+                        const dr = d.getBoundingClientRect();
+                        return dr.width >= 8 && dr.height >= 10 && dr.height <= 420;
+                    });
+                    if (candidates.length === 1) {
+                        barLeaves.push(candidates[0]);
+                    }
+                }
+                if (barLeaves.length >= 3) {
+                    const heights = barLeaves.map((b) => Math.round(b.getBoundingClientRect().height));
+                    const minH = Math.min(...heights);
+                    const maxH = Math.max(...heights);
+                    if (maxH - minH >= 6) {
+                        checkedGroups.add(container);
+                        const allInvisible = barLeaves.every((b) => {
+                            const bs = window.getComputedStyle(b);
+                            const bw = Math.max(
+                                parseFloat(bs.borderTopWidth || '0'),
+                                parseFloat(bs.borderBottomWidth || '0'),
+                                parseFloat(bs.borderLeftWidth || '0'),
+                                parseFloat(bs.borderRightWidth || '0')
+                            );
+                            const hasBorder = bw >= 1.5 && !isTransparentColor(bs.borderTopColor);
+                            return isTransparentColor(bs.backgroundColor) && (!bs.backgroundImage || bs.backgroundImage === 'none') && !hasBorder;
+                        });
+                        if (allInvisible) {
+                            chartIssues.push(
+                                `Bar/funnel chart has ${barLeaves.length} data-sized bars (heights ${minH}px..${maxH}px) that ALL rendered completely transparent — bars are invisible (check backgroundColor / rgb(var(--chart-*)))`
+                            );
+                        }
+                    }
+                }
+            });
+            result.chart_issues = chartIssues.slice(0, 6);
+
             // Build a reasonably unique CSS selector for an element
             function _buildSelector(el, depth) {
                 depth = depth || 0;
@@ -1114,64 +1324,70 @@ class BrowserAgent:
         dom_reports = [{"state": "initial_desktop_1280x800", **initial_dom}]
 
         # Step 1.5: Mobile Viewport Audit (375x812 - modern mobile standard)
-        try:
-            self.page.set_viewport_size({"width": 375, "height": 812})
-            self.page.wait_for_timeout(400)
-            self.screenshot("mobile_viewport")
-            mobile_dom = self.inspect_dom()
-
-            # Test mobile drawer/hamburger if present
-            mobile_menu_clicked = False
-            target = self.get_target_frame()
+        # On surgical revisions, only run mobile audit if the verification contract specifically targets mobile/responsive/overflow.
+        contract_blob = str(verification_contract or "").lower()
+        should_run_mobile_audit = (not is_revision) or any(
+            k in contract_blob for k in ("mobile", "responsive", "overflow", "375", "drawer")
+        )
+        if should_run_mobile_audit:
             try:
-                menu_selectors = [
-                    "button[aria-label*='menu' i]",
-                    "button[aria-label*='sidebar' i]",
-                    "button[aria-label*='nav' i]",
-                    "button[aria-label*='drawer' i]",
-                    "button:has(svg.lucide-menu)",
-                    "button:has(svg[class*='menu'])",
-                    "[data-testid*='mobile-menu']",
-                    "[data-testid*='hamburger']",
-                    "header button",
-                ]
-                for sel in menu_selectors:
-                    try:
-                        btn = target.locator(sel).first
-                        if btn.is_visible(timeout=200):
-                            btn_text = (btn.inner_text() or "").lower()
-                            btn_aria = (btn.get_attribute("aria-label") or "").lower()
-                            if any(k in btn_text or k in btn_aria for k in ["theme", "light", "dark", "mode"]):
-                                continue
-                            btn.click(timeout=1500)
-                            self.page.wait_for_timeout(400)
-                            self.screenshot("mobile_drawer_open")
-                            mobile_menu_clicked = True
-                            break
-                    except Exception:
-                        continue
-            except Exception as drawer_err:
-                print(f"[BrowserAgent] Mobile drawer test note: {drawer_err}")
+                self.page.set_viewport_size({"width": 375, "height": 812})
+                self.page.wait_for_timeout(400)
+                self.screenshot("mobile_viewport")
+                mobile_dom = self.inspect_dom()
 
-            dom_reports.append({
-                "state": "mobile_viewport_375x812" + ("_with_drawer" if mobile_menu_clicked else ""),
-                "mobile_audit": {
-                    "viewport": "375x812",
-                    "overflow_issues": mobile_dom.get("overflow_issues", 0),
-                    "has_horizontal_page_overflow": mobile_dom.get("has_horizontal_page_overflow", False),
-                    "mobile_menu_tested": mobile_menu_clicked,
-                },
-                **mobile_dom,
-            })
-        except Exception as mobile_err:
-            print(f"[BrowserAgent] Mobile audit warning: {mobile_err}")
-        finally:
-            # Safely restore standard desktop viewport
-            try:
-                self.page.set_viewport_size({"width": 1280, "height": 800})
-                self.page.wait_for_timeout(300)
-            except Exception:
-                pass
+                # Test mobile drawer/hamburger if present
+                mobile_menu_clicked = False
+                target = self.get_target_frame()
+                try:
+                    menu_selectors = [
+                        "button[aria-label*='menu' i]",
+                        "button[aria-label*='sidebar' i]",
+                        "button[aria-label*='nav' i]",
+                        "button[aria-label*='drawer' i]",
+                        "button:has(svg.lucide-menu)",
+                        "button:has(svg[class*='menu'])",
+                        "[data-testid*='mobile-menu']",
+                        "[data-testid*='hamburger']",
+                        "header button",
+                    ]
+                    for sel in menu_selectors:
+                        try:
+                            btn = target.locator(sel).first
+                            if btn.is_visible(timeout=200):
+                                btn_text = (btn.inner_text() or "").lower()
+                                btn_aria = (btn.get_attribute("aria-label") or "").lower()
+                                if any(k in btn_text or k in btn_aria for k in ["theme", "light", "dark", "mode"]):
+                                    continue
+                                btn.click(timeout=1500)
+                                self.page.wait_for_timeout(400)
+                                self.screenshot("mobile_drawer_open")
+                                mobile_menu_clicked = True
+                                break
+                        except Exception:
+                            continue
+                except Exception as drawer_err:
+                    print(f"[BrowserAgent] Mobile drawer test note: {drawer_err}")
+
+                dom_reports.append({
+                    "state": "mobile_viewport_375x812" + ("_with_drawer" if mobile_menu_clicked else ""),
+                    "mobile_audit": {
+                        "viewport": "375x812",
+                        "overflow_issues": mobile_dom.get("overflow_issues", 0),
+                        "has_horizontal_page_overflow": mobile_dom.get("has_horizontal_page_overflow", False),
+                        "mobile_menu_tested": mobile_menu_clicked,
+                    },
+                    **mobile_dom,
+                })
+            except Exception as mobile_err:
+                print(f"[BrowserAgent] Mobile audit warning: {mobile_err}")
+            finally:
+                # Safely restore standard desktop viewport
+                try:
+                    self.page.set_viewport_size({"width": 1280, "height": 800})
+                    self.page.wait_for_timeout(300)
+                except Exception:
+                    pass
 
         # Step 2: Discover navigation links
         nav_links = initial_dom.get("nav_links", [])

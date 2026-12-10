@@ -264,6 +264,8 @@ def _summarize_issues_for_stepper(issues: list[str], target_route: str = "visual
         return "Detected a build issue — applying surgical fix..."
     blob = " ".join(str(i).lower() for i in (issues or []))
     categories: list[str] = []
+    if any(k in blob for k in ("chart", "recharts", "bar/funnel", "transparent bar", "invisible bar", "series shapes")):
+        categories.append("chart rendering")
     if any(k in blob for k in ("missing mvp page", "stub", "missing requirement", "completeness score")):
         categories.append("missing sections")
     if any(k in blob for k in ("dead navigation", "dead link", "navigation sidebar", "nested layout", "duplicate navigation")):
@@ -272,7 +274,7 @@ def _summarize_issues_for_stepper(issues: list[str], target_route: str = "visual
         categories.append("contrast & theme")
     if any(k in blob for k in ("mobile", "overflow", "visual craft", "layout", "spacing", "popover", "blank")):
         categories.append("layout")
-    if any(k in blob for k in ("broken image", "broken brand logo")):
+    if any(k in blob for k in ("broken image", "broken brand logo", "duplicate card image")):
         categories.append("visual assets")
     if any(k in blob for k in ("interactivity", "motion", "animation")):
         categories.append("interactivity")
@@ -280,7 +282,7 @@ def _summarize_issues_for_stepper(issues: list[str], target_route: str = "visual
     if not categories:
         return "Refining visual layout and interactive details..."
     if len(categories) == 1:
-        return f"Refining {categories[0]} across views..."
+        return f"Refining {categories[0]}..."
     return f"Refining {categories[0]} and {categories[1]}..."
 
 
@@ -429,9 +431,11 @@ def visual_critic_node(state: ForgeState) -> Command:
 
         # If syntax_fixer already tried once and left the exact same render_error, escalate once to visual_refiner
         if same_render_error:
-            print(f"[visual_critic] Render error persisted after syntax_fixer. Escalating once to visual_refiner (syntax attempt {next_syntax}/{render_hard_cap}).")
+            use_agent_esc = (os.getenv("FORGE_AGENT_MODE", "true") or "true").strip().lower() not in ("0", "false", "no", "off")
+            esc_node = "builder_agent" if use_agent_esc else "visual_refiner"
+            print(f"[visual_critic] Render error persisted. Escalating once to {esc_node} (syntax attempt {next_syntax}/{render_hard_cap}).")
             return Command(
-                goto="visual_refiner",
+                goto=esc_node,
                 update={
                     "previous_critique": {
                         "issues": current_issues,
@@ -452,9 +456,11 @@ def visual_critic_node(state: ForgeState) -> Command:
                 },
             )
 
-        print(f"[visual_critic] Render error. Routing to syntax_fixer (syntax attempt {next_syntax}/{render_hard_cap}).")
+        use_agent_repair = (os.getenv("FORGE_AGENT_MODE", "true") or "true").strip().lower() not in ("0", "false", "no", "off")
+        repair_target_node = "builder_agent" if use_agent_repair else "syntax_fixer"
+        print(f"[visual_critic] Render error. Routing to {repair_target_node} (syntax attempt {next_syntax}/{render_hard_cap}).")
         return Command(
-            goto="syntax_fixer",
+            goto=repair_target_node,
             update={
                 "previous_critique": {"issues": current_issues, "repair_instructions": current_instructions},
                 "critique": {
@@ -492,6 +498,23 @@ def visual_critic_node(state: ForgeState) -> Command:
         or _cr.get("affects_theme")
         or _cr.get("intent_domain") == "theme_styling"
     )
+    _req_lower = (user_request or "").lower()
+    is_surgical_patch = bool(
+        state.get("scope") == "patch"
+        and current_files
+        and not is_redesign
+        and not is_theme_change_turn
+    )
+    user_asked_mobile = any(
+        k in _req_lower for k in ("mobile", "responsive", "overflow", "375", "phone", "small screen", "horizontal scroll")
+    )
+    user_asked_theme_or_contrast = bool(
+        is_theme_change_turn
+        or any(k in _req_lower for k in ("theme", "contrast", "dark mode", "light mode", "color", "colour", "readable", "visibility", "border", "palette"))
+    )
+    user_asked_nav_or_pages = any(
+        k in _req_lower for k in ("page", "route", "sidebar", "nav", "navigation", "link", "menu", "tab")
+    )
     from utils.theme_utils import infer_target_theme_mode
     expected_theme_mode = infer_target_theme_mode(user_request) if is_theme_change_turn else None
     if expected_theme_mode == "unknown":
@@ -519,6 +542,10 @@ def visual_critic_node(state: ForgeState) -> Command:
                 entry = f"State: {state_name} | Headings: {headings} | Empty containers: {report.get('empty_containers', 0)}"
                 if report.get("broken_images"):
                     entry += f" | Failed image resources: {report['broken_images']}"
+                if report.get("duplicate_image_issues"):
+                    entry += f" | DUPLICATE CARD IMAGES: {report['duplicate_image_issues']}"
+                if report.get("chart_issues"):
+                    entry += f" | CHART VISIBILITY DEFECTS: {report['chart_issues']}"
                 if report.get("awkward_nav_wraps"):
                     entry += f" | Multi-line text elements in nav: {report['awkward_nav_wraps']}"
                 if report.get("theme_audit"):
@@ -558,9 +585,10 @@ def visual_critic_node(state: ForgeState) -> Command:
                     screenshots[0],
                 )
                 secondary_shots = [s for s in screenshots if s is not primary_shot][:8]
+                safe_pid = re.sub(r"[^a-zA-Z0-9_-]+", "", str(state.get("project_id") or "default"))[:24] or "default"
                 contact_sheet = build_labeled_contact_sheet(
                     secondary_shots,
-                    output_path="output/critic_contact_sheet.png",
+                    output_path=os.path.join("output", safe_pid, "critic_contact_sheet.png"),
                 )
                 if contact_sheet:
                     prioritized_screenshots = [primary_shot, contact_sheet]
@@ -590,6 +618,17 @@ def visual_critic_node(state: ForgeState) -> Command:
                     f"The user attached reference image(s) as domain content / starting inspiration and requested a richer, interactive, or reimagined experience.\n"
                     f"1. FULFILLMENT & DEPTH (BLOCKING): Verify the output covers BOTH the real domain content from the image(s) AND the user's requested expansion, interactivity, and visual/motion direction. REJECT if the output is a bare, static, or minimal stub.\n"
                     f"2. BRAND vs METAPHOR SEPARATION: Keep the company name/logo grounded in the product domain rather than lazily naming the brand after a requested animation motif."
+                )
+            elif is_surgical_patch:
+                changed = ", ".join(affected) if affected else "the target component named in the request"
+                review_context += (
+                    f"\n\nSURGICAL PATCH AUDIT MODE (STRICTLY SCOPED TO USER REQUEST):\n"
+                    f"Changed files: {changed}.\n"
+                    f"1. PRIMARY REQUEST VERIFICATION (BLOCKING): Verify ONLY whether the user's specific request (`{user_request}`) is visibly, unmistakably fixed in the rendered screenshot(s). "
+                    f"For example, if the user reported missing charts/bars/visuals, confirm actual rendered chart bars/lines/series are clearly visible with solid color (NOT just floating numbers or axis labels!). "
+                    f"If the requested fix is STILL missing or broken, list it in `missing_requirements`, set `is_approved = False`, and emit concrete `repair_tickets` targeting ONLY the file(s) responsible for this fix.\n"
+                    f"2. ZERO SCOPE CREEP (CRITICAL): Do NOT fail, penalize scores, or emit repair tickets for pre-existing unrelated areas the user did NOT ask to change (such as unrelated mobile spacing, global theme/border polish, untouched sections, or other routes). "
+                    f"Only flag regressions, runtime errors, broken charts/assets, or failures directly tied to `{user_request}`."
                 )
             elif is_follow_up:
                 changed = ", ".join(affected) if affected else "the screen named in the request"
@@ -678,15 +717,18 @@ def visual_critic_node(state: ForgeState) -> Command:
                     view_type = "Mobile Viewport (375x812)" if "mobile" in ss["name"].lower() else "Desktop Viewport (1280x800)"
                     critic_text += f"- Image {i}: '{ss['name']}' [{view_type}]\n"
 
-            # Layer 1 Static Audit summary
+            # Layer 1 Static Audit summary (scoped on surgical patches so unrelated pre-existing notes don't bait critic)
             l1_issues = (static_audit or {}).get("blocking_issues") or []
             l1_routes = ((static_audit or {}).get("route_graph") or {}).get("defined_routes") or []
-            critic_text += f"\nLayer 1 Static Audit (esbuild + MVP coverage + route graph):\n"
-            critic_text += f"- Mounted routes in App.tsx: {l1_routes}\n"
-            if l1_issues:
-                critic_text += "- Layer 1 Blocking Defects:\n" + "\n".join(f"  * {x}" for x in l1_issues[:8]) + "\n"
+            if is_surgical_patch:
+                critic_text += f"\nLayer 1 Static Audit: Surgical patch mode active — evaluate ONLY whether `{user_request}` is fixed (ignore pre-existing unrelated routes/theme notes).\n"
             else:
-                critic_text += "- Layer 1 Status: PASSED (0 esbuild errors, 0 dead links, 100% MVP routes wired).\n"
+                critic_text += f"\nLayer 1 Static Audit (esbuild + MVP coverage + route graph):\n"
+                critic_text += f"- Mounted routes in App.tsx: {l1_routes}\n"
+                if l1_issues:
+                    critic_text += "- Layer 1 Blocking Defects:\n" + "\n".join(f"  * {x}" for x in l1_issues[:8]) + "\n"
+                else:
+                    critic_text += "- Layer 1 Status: PASSED (0 esbuild errors, 0 dead links, 100% MVP routes wired).\n"
 
             critic_text += f"\nDOM Inspection & Layer 2 Telemetry Summary:\n{dom_summary}"
             if console_errors:
@@ -835,6 +877,8 @@ def visual_critic_node(state: ForgeState) -> Command:
     # ── Deterministic Quality Floor & Objective DOM Telemetry Gate ──
     # Prevent rubber-stamping half-baked UIs, broken assets, overflow, or runtime console errors
     # while still respecting hard_cap / loop_detector so repairs never loop indefinitely.
+    # On surgical `patch` turns, scope blocking gates strictly to the user's request + runtime/chart/asset regressions
+    # so unrelated global audits (mobile overflow, pre-existing theme residue, untouched pages) stay advisory only.
     blocking_issues: list[str] = []
     advisory_notes: list[str] = []
     if evaluation:
@@ -844,82 +888,108 @@ def visual_critic_node(state: ForgeState) -> Command:
         # 0. Layer 1 Deterministic Static Audit Gate (esbuild, missing MVP pages, dead links)
         if static_audit and isinstance(static_audit, dict):
             mvp_cov = static_audit.get("mvp_coverage") or {}
+            enforce_global_pages = (not is_surgical_patch) or user_asked_nav_or_pages
             for mp in mvp_cov.get("missing_pages") or []:
                 fpath = mp.get("file_path") or "src/pages/MissingPage.tsx"
-                blocking_issues.append(f"Missing MVP page: {mp.get('component_name')} ({mp.get('path')}) at {fpath}")
-                blocking_repairs.append(f"Create missing MVP page {fpath} for route {mp.get('path')} and mount it in src/App.tsx.")
-                auto_tickets.append(RepairTicket(
-                    file_path=fpath,
-                    ticket_type="missing_page",
-                    severity="blocking",
-                    description=f"Planned MVP page '{mp.get('component_name')}' ({mp.get('path')}) was not generated.",
-                    exact_fix=f"Build complete page {fpath} implementing {mp.get('required_sections') or mp.get('purpose')} and wire route '{mp.get('path')}' in src/App.tsx.",
-                ))
+                msg = f"Missing MVP page: {mp.get('component_name')} ({mp.get('path')}) at {fpath}"
+                if enforce_global_pages:
+                    blocking_issues.append(msg)
+                    blocking_repairs.append(f"Create missing MVP page {fpath} for route {mp.get('path')} and mount it in src/App.tsx.")
+                    auto_tickets.append(RepairTicket(
+                        file_path=fpath,
+                        ticket_type="missing_page",
+                        severity="blocking",
+                        description=f"Planned MVP page '{mp.get('component_name')}' ({mp.get('path')}) was not generated.",
+                        exact_fix=f"Build complete page {fpath} implementing {mp.get('required_sections') or mp.get('purpose')} and wire route '{mp.get('path')}' in src/App.tsx.",
+                    ))
+                else:
+                    advisory_notes.append(msg)
             for sp in mvp_cov.get("stub_pages") or []:
                 fpath = sp.get("file_path") or "src/App.tsx"
-                blocking_issues.append(f"Stub MVP page: {fpath} ({sp.get('path')}) has only {sp.get('lines')} lines")
-                blocking_repairs.append(f"Expand stub page {fpath} into a full interactive view with rich domain content.")
-                auto_tickets.append(RepairTicket(
-                    file_path=fpath,
-                    ticket_type="missing_page",
-                    severity="blocking",
-                    description=f"Page {fpath} is a bare stub ({sp.get('lines')} lines).",
-                    exact_fix=f"Rewrite {fpath} with full studio-grade UI, real domain cards/widgets, and working state.",
-                ))
+                msg = f"Stub MVP page: {fpath} ({sp.get('path')}) has only {sp.get('lines')} lines"
+                if enforce_global_pages:
+                    blocking_issues.append(msg)
+                    blocking_repairs.append(f"Expand stub page {fpath} into a full interactive view with rich domain content.")
+                    auto_tickets.append(RepairTicket(
+                        file_path=fpath,
+                        ticket_type="missing_page",
+                        severity="blocking",
+                        description=f"Page {fpath} is a bare stub ({sp.get('lines')} lines).",
+                        exact_fix=f"Rewrite {fpath} with full studio-grade UI, real domain cards/widgets, and working state.",
+                    ))
+                else:
+                    advisory_notes.append(msg)
             for dl in (static_audit.get("route_graph") or {}).get("dead_links") or []:
                 fpath = dl.get("file") or "src/App.tsx"
                 target_path = dl.get("target") or "/"
-                blocking_issues.append(f"Dead navigation link in {fpath} -> '{target_path}' (no matching <Route> in src/App.tsx)")
-                blocking_repairs.append(f"Fix dead link '{target_path}' in {fpath}: either mount a real page at '{target_path}' in src/App.tsx or point the link to an existing mounted route.")
-                auto_tickets.append(RepairTicket(
-                    file_path=fpath,
-                    ticket_type="dead_link",
-                    severity="blocking",
-                    description=f"Navigation link to '{target_path}' has no matching <Route> in src/App.tsx.",
-                    exact_fix=f"Build/mount route '{target_path}' in src/App.tsx or align the link in {fpath} to the exact mounted route path.",
-                ))
+                msg = f"Dead navigation link in {fpath} -> '{target_path}' (no matching <Route> in src/App.tsx)"
+                if enforce_global_pages:
+                    blocking_issues.append(msg)
+                    blocking_repairs.append(f"Fix dead link '{target_path}' in {fpath}: either mount a real page at '{target_path}' in src/App.tsx or point the link to an existing mounted route.")
+                    auto_tickets.append(RepairTicket(
+                        file_path=fpath,
+                        ticket_type="dead_link",
+                        severity="blocking",
+                        description=f"Navigation link to '{target_path}' has no matching <Route> in src/App.tsx.",
+                        exact_fix=f"Build/mount route '{target_path}' in src/App.tsx or align the link in {fpath} to the exact mounted route path.",
+                    ))
+                else:
+                    advisory_notes.append(msg)
 
             for nl in (static_audit.get("nested_layouts") or []):
                 fpath = nl.get("file") or "src/pages/Settings.tsx"
-                blocking_issues.append(f"Nested Layout defect in {fpath}: {nl.get('reason')}")
-                blocking_repairs.append(
-                    f"Remove the inner <Layout>/<TopBar>/<Sidebar> wrapper from {fpath} — src/App.tsx already wraps workspace routes inside <Layout />. Return only the page's own inner content so the page is not empty or double-headed."
-                )
-                auto_tickets.append(RepairTicket(
-                    file_path=fpath,
-                    ticket_type="layout",
-                    severity="blocking",
-                    description=nl.get("reason") or f"{fpath} wraps itself in <Layout> causing duplicate headers and empty content.",
-                    exact_fix=f"Remove <Layout> import and wrapper JSX from {fpath}; return only the inner page content container.",
-                ))
+                msg = f"Nested Layout defect in {fpath}: {nl.get('reason')}"
+                if enforce_global_pages:
+                    blocking_issues.append(msg)
+                    blocking_repairs.append(
+                        f"Remove the inner <Layout>/<TopBar>/<Sidebar> wrapper from {fpath} — src/App.tsx already wraps workspace routes inside <Layout />. Return only the page's own inner content so the page is not empty or double-headed."
+                    )
+                    auto_tickets.append(RepairTicket(
+                        file_path=fpath,
+                        ticket_type="layout",
+                        severity="blocking",
+                        description=nl.get("reason") or f"{fpath} wraps itself in <Layout> causing duplicate headers and empty content.",
+                        exact_fix=f"Remove <Layout> import and wrapper JSX from {fpath}; return only the inner page content container.",
+                    ))
+                else:
+                    advisory_notes.append(msg)
 
             # Layer 1 Theme Consistency Gate (token math + off-theme TSX residue)
             theme_audit = static_audit.get("theme_audit") or {}
             detected_mode = theme_audit.get("detected_mode") or "active"
+            enforce_theme_gate = (not is_surgical_patch) or user_asked_theme_or_contrast
             for c_iss in (theme_audit.get("css_issues") or []):
-                blocking_issues.append(f"Theme token defect: {c_iss}")
-                blocking_repairs.append(f"Fix CSS token in src/index.css: {c_iss}")
-                auto_tickets.append(RepairTicket(
-                    file_path="src/index.css",
-                    ticket_type="contrast",
-                    severity="blocking",
-                    description=c_iss,
-                    exact_fix="Update `:root` space-separated RGB triplets in src/index.css with soft calibrated `--border` and WCAG AA `--foreground`/`--muted-foreground`.",
-                ))
+                msg = f"Theme token defect: {c_iss}"
+                if enforce_theme_gate:
+                    blocking_issues.append(msg)
+                    blocking_repairs.append(f"Fix CSS token in src/index.css: {c_iss}")
+                    auto_tickets.append(RepairTicket(
+                        file_path="src/index.css",
+                        ticket_type="contrast",
+                        severity="blocking",
+                        description=c_iss,
+                        exact_fix="Update `:root` space-separated RGB triplets in src/index.css with soft calibrated `--border` and WCAG AA `--foreground`/`--muted-foreground`.",
+                    ))
+                else:
+                    advisory_notes.append(msg)
             for r_file, r_hits in list((theme_audit.get("residue_files") or {}).items())[:6]:
                 hits_str = "; ".join(r_hits[:2])
-                blocking_issues.append(f"Theme residue in {r_file} ({detected_mode} mode): {hits_str}")
-                blocking_repairs.append(
-                    f"Clean off-theme residue in {r_file} for {detected_mode} mode ({hits_str}). "
-                    f"Replace hardcoded dark/light classes with semantic tokens (`bg-card`, `text-foreground`, `text-muted-foreground`, `border-border`, `bg-success/15 text-success`, `bg-danger/15 text-danger`) and CSS-variable Recharts colors."
-                )
-                auto_tickets.append(RepairTicket(
-                    file_path=r_file,
-                    ticket_type="contrast",
-                    severity="blocking",
-                    description=f"Off-theme residue in {r_file} ({detected_mode} mode): {hits_str}",
-                    exact_fix=f"Migrate hardcoded theme classes in {r_file} to semantic tokens (`bg-card`, `border-border`, `text-foreground`, `bg-success/15 text-success`, `bg-danger/15 text-danger`) matching {detected_mode} mode.",
-                ))
+                msg = f"Theme residue in {r_file} ({detected_mode} mode): {hits_str}"
+                if enforce_theme_gate:
+                    blocking_issues.append(msg)
+                    blocking_repairs.append(
+                        f"Clean off-theme residue in {r_file} for {detected_mode} mode ({hits_str}). "
+                        f"Replace hardcoded dark/light classes with semantic tokens (`bg-card`, `text-foreground`, `text-muted-foreground`, `border-border`, `bg-success/15 text-success`, `bg-danger/15 text-danger`) and CSS-variable Recharts colors."
+                    )
+                    auto_tickets.append(RepairTicket(
+                        file_path=r_file,
+                        ticket_type="contrast",
+                        severity="blocking",
+                        description=f"Off-theme residue in {r_file} ({detected_mode} mode): {hits_str}",
+                        exact_fix=f"Migrate hardcoded theme classes in {r_file} to semantic tokens (`bg-card`, `border-border`, `text-foreground`, `bg-success/15 text-success`, `bg-danger/15 text-danger`) matching {detected_mode} mode.",
+                    ))
+                else:
+                    advisory_notes.append(msg)
 
         # 1. Enforce structured rubric floor (completeness / craft / interactivity / missing requirements)
         missing_reqs = [m for m in (getattr(evaluation, "missing_requirements", None) or []) if str(m).strip()]
@@ -930,15 +1000,16 @@ def visual_critic_node(state: ForgeState) -> Command:
         if missing_reqs:
             blocking_issues.extend([f"Missing requirement: {m}" for m in missing_reqs])
             blocking_repairs.append("Implement all missing requirements completely: " + "; ".join(missing_reqs))
-        if comp_score < 7:
-            blocking_issues.append(f"Completeness score below bar ({comp_score}/10): UI appears incomplete or stubbed.")
-            blocking_repairs.append("Expand sparse/stub sections with complete domain content and working UI matching the blueprint and user request.")
-        if craft_score < 7:
-            blocking_issues.append(f"Visual craft score below bar ({craft_score}/10): layout, contrast, or spacing needs polish.")
-            blocking_repairs.append("Fix layout alignment, visual hierarchy, color contrast, and responsive spacing across desktop and mobile viewports.")
-        if motion_score < 7:
-            blocking_issues.append(f"Interactivity/motion score below bar ({motion_score}/10): controls or requested animations are under-implemented.")
-            blocking_repairs.append("Wire interactive states/handlers and implement requested framer-motion transitions or custom SVG visuals.")
+        if not is_surgical_patch:
+            if comp_score < 7:
+                blocking_issues.append(f"Completeness score below bar ({comp_score}/10): UI appears incomplete or stubbed.")
+                blocking_repairs.append("Expand sparse/stub sections with complete domain content and working UI matching the blueprint and user request.")
+            if craft_score < 7:
+                blocking_issues.append(f"Visual craft score below bar ({craft_score}/10): layout, contrast, or spacing needs polish.")
+                blocking_repairs.append("Fix layout alignment, visual hierarchy, color contrast, and responsive spacing across desktop and mobile viewports.")
+            if motion_score < 7:
+                blocking_issues.append(f"Interactivity/motion score below bar ({motion_score}/10): controls or requested animations are under-implemented.")
+                blocking_repairs.append("Wire interactive states/handlers and implement requested framer-motion transitions or custom SVG visuals.")
 
         # 2. Check forbidden 'ForgeUI' brand leak in generated UI
         if "BRAND LEAK DETECTED" in code_manifest:
@@ -950,13 +1021,56 @@ def visual_critic_node(state: ForgeState) -> Command:
         if visual_evidence and isinstance(visual_evidence, dict):
             console_errs = [
                 str(err) for err in (visual_evidence.get("console_errors") or [])
-                if any(tok in str(err) for tok in ("TypeError", "ReferenceError", "SyntaxError", "Uncaught", "RangeError"))
+                if any(
+                    tok in str(err)
+                    for tok in (
+                        "TypeError",
+                        "ReferenceError",
+                        "SyntaxError",
+                        "Uncaught",
+                        "RangeError",
+                        "Error:",
+                        "must be used inside",
+                        "must be used within",
+                        "render error",
+                        "Minified React error",
+                        "Maximum update depth",
+                    )
+                )
             ]
             if console_errs:
                 blocking_issues.append(f"Runtime console error(s): {console_errs[0][:180]}")
                 blocking_repairs.append(f"Fix runtime console error in source code: {console_errs[0][:220]}")
 
             for report in visual_evidence.get("dom_reports", []):
+                # Deterministic Chart & Bar Visibility Gate (ALWAYS BLOCKING — even on surgical patches!)
+                chart_issues = report.get("chart_issues") or []
+                if chart_issues:
+                    view_label = report.get("state", "viewport")
+                    top_chart = chart_issues[:3]
+                    blocking_issues.append(
+                        f"Invisible/broken chart visualization ({view_label}): " + "; ".join(str(c) for c in top_chart)
+                    )
+                    blocking_repairs.append(
+                        f"CRITICAL CHART VISIBILITY FIX ({view_label}): "
+                        + "; ".join(str(c) for c in top_chart)
+                        + ". NEVER pass bare `var(--chart-1)` as an inline style or Recharts fill/stroke when tokens in `src/index.css` are space-separated RGB triplets — ALWAYS wrap as `rgb(var(--chart-1))` or solid hex colors, and ensure `<ResponsiveContainer>` has an explicit numeric height."
+                    )
+                    chart_target = next(
+                        (fp for fp in (state.get("affected_files") or []) if fp in current_files),
+                        None,
+                    ) or next(
+                        (fp for fp in current_files if any(k in fp.lower() for k in ("chart", "dashboard", "mockup", "funnel", "analytics", "data.ts"))),
+                        "src/App.tsx",
+                    )
+                    auto_tickets.append(RepairTicket(
+                        file_path=chart_target,
+                        ticket_type="visual_defect",
+                        severity="blocking",
+                        description=f"Chart bars/series rendered invisible/transparent: {top_chart[0]}",
+                        exact_fix="Wrap all RGB-triplet CSS variables in `rgb(var(--chart-*))` (never bare `var(--chart-*)`), replace broken `${color}33` suffixes with `color-mix(...)` or valid rgba, and verify chart bars/series render with opaque visible colors.",
+                    ))
+
                 for bl in report.get("broken_logos", []):
                     issue_text = bl.get("issue") if isinstance(bl, dict) else str(bl)
                     bp_logo = blueprint.get("logo_url") or ""
@@ -973,8 +1087,33 @@ def visual_critic_node(state: ForgeState) -> Command:
                     else:
                         advisory_notes.append(f"Image assets failed to load: {len(broken)} items")
 
+                dup_imgs = report.get("duplicate_image_issues") or []
+                if dup_imgs:
+                    user_asked_images = any(k in _req_lower for k in ("image", "photo", "picture", "visual", "card", "illustration"))
+                    if (not is_surgical_patch or user_asked_images) and current_visual_attempts < 2:
+                        blocking_issues.append(f"Duplicate card imagery: {dup_imgs[0]}")
+                        blocking_repairs.append(
+                            f"Fix duplicate card images ({dup_imgs[0]}). Map EVERY distinct feature/case-study card to its own UNIQUE URL from the VERIFIED VISUAL ASSET MANIFEST (never reuse one image across sibling cards; if there are more cards than photos, use structured UI/metric cards for extras)."
+                        )
+                        dup_target = next(
+                            (fp for fp in current_files if fp.endswith("src/lib/data.ts")),
+                            None,
+                        ) or next(
+                            (fp for fp in current_files if "landing" in fp.lower() or "feature" in fp.lower()),
+                            "src/App.tsx",
+                        )
+                        auto_tickets.append(RepairTicket(
+                            file_path=dup_target,
+                            ticket_type="visual_defect",
+                            severity="blocking",
+                            description=dup_imgs[0],
+                            exact_fix="Assign each card a distinct unused URL from the VERIFIED VISUAL ASSET MANIFEST matching its label; never repeat the same photo across sibling cards.",
+                        ))
+                    else:
+                        advisory_notes.append(f"Duplicate card image note: {dup_imgs[0]}")
+
                 if "mobile" in report.get("state", "").lower() and report.get("has_horizontal_page_overflow"):
-                    if current_visual_attempts < 2:
+                    if (not is_surgical_patch or user_asked_mobile) and current_visual_attempts < 2:
                         blocking_issues.append("Mobile viewport (375px) has horizontal page overflow")
                         blocking_repairs.append("Use overflow-x-clip on root/sections and fix wide fixed-width elements or grids so 375px mobile has zero horizontal overflow.")
                     else:
@@ -989,6 +1128,7 @@ def visual_critic_node(state: ForgeState) -> Command:
 
                 # Deterministic pixel-sampled WCAG contrast audit gate ($0 extra LLM cost)
                 # Severe (<3.0:1 regular, <2.5:1 large) blocks & triggers repair; 3.0-4.5:1 muted controls stay advisory.
+                # On surgical patches unrelated to theme/contrast, demote to advisory so we don't rewrite untouched UI.
                 contrast_audit = report.get("contrast_audit") or {}
                 contrast_failures = [
                     f for f in (contrast_audit.get("failures") or [])
@@ -1001,14 +1141,17 @@ def visual_critic_node(state: ForgeState) -> Command:
                         f"<{f.get('tag')}> \"{f.get('text', '')[:40]}\" has {f.get('ratio')}:1 contrast (needs >={f.get('required')}:1; text {f.get('fg')} over rendered bg {f.get('bg')})"
                         for f in top_fails
                     ]
-                    blocking_issues.append(
-                        f"WCAG Contrast Failure ({view_label}, {len(contrast_failures)} element(s)): " + "; ".join(summary_items)
-                    )
-                    blocking_repairs.append(
-                        f"CRITICAL VISIBILITY FIX ({view_label}): Fix low-contrast text measured directly from rendered pixels — "
-                        + "; ".join(summary_items)
-                        + ". Ensure dark text sits ONLY on light surfaces (e.g. pale backgrounds or high-opacity light cards), and light/white text sits ONLY on dark surfaces so every text element achieves >=4.5:1 WCAG contrast."
-                    )
+                    if (not is_surgical_patch) or user_asked_theme_or_contrast:
+                        blocking_issues.append(
+                            f"WCAG Contrast Failure ({view_label}, {len(contrast_failures)} element(s)): " + "; ".join(summary_items)
+                        )
+                        blocking_repairs.append(
+                            f"CRITICAL VISIBILITY FIX ({view_label}): Fix low-contrast text measured directly from rendered pixels — "
+                            + "; ".join(summary_items)
+                            + ". Ensure dark text sits ONLY on light surfaces (e.g. pale backgrounds or high-opacity light cards), and light/white text sits ONLY on dark surfaces so every text element achieves >=4.5:1 WCAG contrast."
+                        )
+                    else:
+                        advisory_notes.append(f"Pre-existing contrast note ({view_label}): {summary_items[0]}")
                 advisory_contrast = [
                     f for f in (contrast_audit.get("advisory_failures") or [])
                     if isinstance(f, dict)
@@ -1024,9 +1167,9 @@ def visual_critic_node(state: ForgeState) -> Command:
                 if wraps:
                     advisory_notes.append("Nav links wrap across multiple lines")
 
-                # Layer 2 Geometry & axe-core Gates
+                # Layer 2 Geometry & axe-core Gates (global layout quality; advisory on surgical patches)
                 geo = report.get("geometry_audit") or {}
-                if geo:
+                if geo and not is_surgical_patch:
                     view_label = report.get("state", "view")
                     blank_boxes = geo.get("blank_boxes") or []
                     if len(blank_boxes) >= 2:
@@ -1076,35 +1219,36 @@ def visual_critic_node(state: ForgeState) -> Command:
                     sample = "; ".join(f"{v['id']} ({v['nodes_count']}x)" for v in (axe.get("violations") or [])[:3])
                     advisory_notes.append(f"axe-core critical accessibility check on {report.get('state')}: {sample}")
 
-            for dead_label in (visual_evidence.get("dead_nav_clicks") or []):
-                blocking_issues.append(f"Dead navigation click: clicking '{dead_label}' did not change route or view.")
-                blocking_repairs.append(
-                    f"Wire '{dead_label}' navigation link to a real page and matching `<Route>` in src/App.tsx so clicking it opens a dedicated working screen."
-                )
-                auto_tickets.append(RepairTicket(
-                    file_path="src/App.tsx",
-                    ticket_type="dead_link",
-                    severity="blocking",
-                    description=f"Clicking nav item '{dead_label}' had no effect.",
-                    exact_fix=f"Create and mount a dedicated route/page for '{dead_label}' in src/App.tsx and match its `to` path in the sidebar/navbar.",
-                ))
+            if (not is_surgical_patch) or user_asked_nav_or_pages:
+                for dead_label in (visual_evidence.get("dead_nav_clicks") or []):
+                    blocking_issues.append(f"Dead navigation click: clicking '{dead_label}' did not change route or view.")
+                    blocking_repairs.append(
+                        f"Wire '{dead_label}' navigation link to a real page and matching `<Route>` in src/App.tsx so clicking it opens a dedicated working screen."
+                    )
+                    auto_tickets.append(RepairTicket(
+                        file_path="src/App.tsx",
+                        ticket_type="dead_link",
+                        severity="blocking",
+                        description=f"Clicking nav item '{dead_label}' had no effect.",
+                        exact_fix=f"Create and mount a dedicated route/page for '{dead_label}' in src/App.tsx and match its `to` path in the sidebar/navbar.",
+                    ))
 
-            # Multi-page app must actually render its navigation shell (never 0 nav links!)
-            mvp_nav_expected = [p for p in (blueprint.get("mvp_pages") or []) if isinstance(p, dict) and p.get("nav_label")]
-            if len(mvp_nav_expected) >= 3 and visual_evidence.get("nav_links_found", 0) == 0:
-                blocking_issues.append(
-                    f"Missing navigation sidebar/header: 0 navigation links rendered for a {len(mvp_nav_expected)}-page app."
-                )
-                blocking_repairs.append(
-                    "Ensure src/components/Layout.tsx renders all top-level `<NavLink>` items and is mounted in src/App.tsx wrapping workspace routes."
-                )
-                auto_tickets.append(RepairTicket(
-                    file_path="src/components/Layout.tsx",
-                    ticket_type="layout",
-                    severity="blocking",
-                    description="App has 0 rendered navigation links despite multiple MVP pages.",
-                    exact_fix="Add/mount src/components/Layout.tsx with <NavLink> items for all top-level routes and <Outlet />.",
-                ))
+                # Multi-page app must actually render its navigation shell (never 0 nav links!)
+                mvp_nav_expected = [p for p in (blueprint.get("mvp_pages") or []) if isinstance(p, dict) and p.get("nav_label")]
+                if len(mvp_nav_expected) >= 3 and visual_evidence.get("nav_links_found", 0) == 0:
+                    blocking_issues.append(
+                        f"Missing navigation sidebar/header: 0 navigation links rendered for a {len(mvp_nav_expected)}-page app."
+                    )
+                    blocking_repairs.append(
+                        "Ensure src/components/Layout.tsx renders all top-level `<NavLink>` items and is mounted in src/App.tsx wrapping workspace routes."
+                    )
+                    auto_tickets.append(RepairTicket(
+                        file_path="src/components/Layout.tsx",
+                        ticket_type="layout",
+                        severity="blocking",
+                        description="App has 0 rendered navigation links despite multiple MVP pages.",
+                        exact_fix="Add/mount src/components/Layout.tsx with <NavLink> items for all top-level routes and <Outlet />.",
+                    ))
 
         if auto_tickets:
             existing_tickets = list(getattr(evaluation, "repair_tickets", None) or [])
@@ -1140,8 +1284,13 @@ def visual_critic_node(state: ForgeState) -> Command:
     if evaluation and evaluation.is_approved:
         critique_payload = evaluation.model_dump()
         critique_payload["advisory_notes"] = advisory_notes
+        critique_payload["unresolved_issues"] = []
         critique_payload["polish_suggestion"] = _build_polish_suggestion([], advisory_notes)
-        critique_payload["stepper_message"] = "Design verified across all routes and viewports."
+        critique_payload["stepper_message"] = (
+            "Requested update verified in live preview."
+            if is_surgical_patch
+            else "Design verified across all routes and viewports."
+        )
         critique_payload["stepper_status"] = "completed"
         return Command(
             goto="summary",
@@ -1174,9 +1323,14 @@ def visual_critic_node(state: ForgeState) -> Command:
         recovery_files = _restore_repair_snapshot(state) if render_error else {}
         critique_payload = evaluation.model_dump()
         critique_payload["advisory_notes"] = advisory_notes
+        unresolved = list(blocking_issues) if blocking_issues else list(evaluation.issues or [])
+        critique_payload["unresolved_issues"] = unresolved
         polish_chip = _build_polish_suggestion(evaluation.issues or [], advisory_notes)
         critique_payload["polish_suggestion"] = polish_chip
-        if _has_severe_unresolved_issue(blocking_issues):
+        if is_surgical_patch and unresolved:
+            critique_payload["stepper_message"] = "Verification paused — requested fix could not be fully confirmed."
+            critique_payload["stepper_status"] = "warning"
+        elif _has_severe_unresolved_issue(blocking_issues) or any("chart" in str(x).lower() for x in unresolved):
             critique_payload["stepper_message"] = "Preview ready — 1 optional polish action available below."
             critique_payload["stepper_status"] = "warning"
         else:
@@ -1207,9 +1361,11 @@ def visual_critic_node(state: ForgeState) -> Command:
     critique_payload["advisory_notes"] = advisory_notes
     critique_payload["stepper_message"] = _summarize_issues_for_stepper(evaluation.issues or [], "visual_refiner")
     critique_payload["stepper_status"] = "repairing"
-    print(f"[visual_critic] Visual defect detected. Routing to visual_refiner for {target} (visual attempt {next_visual}/{visual_hard_cap - 1}).")
+    use_agent_repair = (os.getenv("FORGE_AGENT_MODE", "true") or "true").strip().lower() not in ("0", "false", "no", "off")
+    visual_repair_node = "builder_agent" if use_agent_repair else "visual_refiner"
+    print(f"[visual_critic] Visual defect detected. Routing to {visual_repair_node} for {target} (visual attempt {next_visual}/{visual_hard_cap - 1}).")
     return Command(
-        goto="visual_refiner",
+        goto=visual_repair_node,
         update={
             **_snapshot_files(state),
             "previous_critique": critique_payload,

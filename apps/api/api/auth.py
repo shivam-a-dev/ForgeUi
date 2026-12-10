@@ -187,10 +187,17 @@ async def require_admin(
     return user
 
 
+_PROJECT_ROLE_RANK: dict[str, int] = {
+    "viewer": 1,
+    "editor": 2,
+    "owner": 3,
+}
+
+
 def _fetch_project_for_access_sync(project_id: str) -> dict[str, Any] | None:
     res = (
         _supabase.table("projects")
-        .select("id, owner_id, title, created_at")
+        .select("id, owner_id, title, created_at, public_share_enabled, public_share_token")
         .eq("id", project_id)
         .limit(1)
         .execute()
@@ -198,23 +205,65 @@ def _fetch_project_for_access_sync(project_id: str) -> dict[str, Any] | None:
     return res.data[0] if res.data else None
 
 
+def _resolve_collaborator_role_sync(project_id: str, user: AuthenticatedUser) -> str | None:
+    """Looks up a collaborator membership by user_id or lowercase email, auto-linking user_id if needed."""
+    try:
+        res = (
+            _supabase.table("project_collaborators")
+            .select("id, role, user_id, email")
+            .eq("project_id", project_id)
+            .execute()
+        )
+        rows = res.data or []
+    except Exception:
+        return None
+
+    user_email = (user.email or "").strip().lower()
+    for row in rows:
+        row_uid = str(row.get("user_id") or "")
+        row_email = (row.get("email") or "").strip().lower()
+        if (row_uid and row_uid == user.id) or (user_email and row_email == user_email):
+            if not row_uid and row.get("id"):
+                try:
+                    _supabase.table("project_collaborators").update(
+                        {"user_id": user.id, "updated_at": "NOW()"}
+                    ).eq("id", row["id"]).execute()
+                except Exception:
+                    pass
+            role = (row.get("role") or "viewer").strip().lower()
+            return role if role in ("editor", "viewer") else "viewer"
+    return None
+
+
 async def assert_project_access(
     project_id: str,
     user: AuthenticatedUser,
+    required_role: Literal["viewer", "editor", "owner"] = "viewer",
 ) -> dict[str, Any]:
     """
-    Verifies that `project_id` exists and belongs to `user`.
-    Raises 404 if not found or 403 if the caller does not own the project.
+    Verifies that `project_id` exists and `user` has at least `required_role`
+    ('owner' > 'editor' > 'viewer'). Attaches `_access_role` to the returned project dict.
     """
     project = await asyncio.to_thread(_fetch_project_for_access_sync, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
     owner_id = str(project.get("owner_id") or "")
-    if owner_id != user.id:
-        raise HTTPException(
-            status_code=403,
-            detail="You do not have access to this project.",
-        )
+    if owner_id == user.id:
+        effective_role = "owner"
+    else:
+        collab_role = await asyncio.to_thread(_resolve_collaborator_role_sync, project_id, user)
+        if not collab_role:
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have access to this project.",
+            )
+        effective_role = collab_role
 
+    if _PROJECT_ROLE_RANK[effective_role] < _PROJECT_ROLE_RANK[required_role]:
+        if required_role == "owner":
+            raise HTTPException(status_code=403, detail="Only the project owner can manage sharing settings.")
+        raise HTTPException(status_code=403, detail="Editor permissions required for this action.")
+
+    project["_access_role"] = effective_role
     return project

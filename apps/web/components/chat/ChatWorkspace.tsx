@@ -3,6 +3,7 @@
 
 import { useState, useEffect } from 'react';
 import { useStreamGeneration } from '@/hooks/useStreamGeneration';
+import { useProjectCollaboration } from '@/hooks/useProjectCollaboration';
 import { useGenerationStore } from '@/store/generationStore';
 import { useWorkspaceProject } from '@/hooks/useWorkspaceProject';
 import { usePreviewActions } from '@/hooks/usePreviewActions';
@@ -59,7 +60,13 @@ export default function ChatWorkspace({
     activeVersionTurnId,
   } = useStreamGeneration(projectId);
 
-  // 3. Browser Agent Live Streaming
+  // 3. Real-Time Collaborator Presence (Supabase Realtime) & Live Sync
+  const {
+    members: projectMembers,
+    activeEditorName,
+  } = useProjectCollaboration(projectId, { isGenerating });
+
+  // 4. Browser Agent Live Streaming
   const currentRun = useGenerationStore((state) => state.runs[projectId]);
   const browserStreamFrame = currentRun?.browserStreamFrame || null;
   const browserStreamAction = currentRun?.browserStreamAction || null;
@@ -272,6 +279,8 @@ export default function ChatWorkspace({
                       browserStreamAction={browserStreamAction}
                       isGenerating={isGenerating}
                       onAddFilesToChat={handleAddFilesToChat}
+                      collaborators={projectMembers}
+                      activeEditorName={activeEditorName}
                     />
                   ),
                 },

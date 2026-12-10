@@ -23,6 +23,9 @@ import { Button } from '@/components/ui/button';
 import { Tooltip } from '@/components/ui/tooltip';
 import { CommonDropdown } from '@/components/ui/common-dropdown';
 import { CommonTabs } from '@/components/ui/common-tabs';
+import { ShareExportPopup } from '@/components/preview/ShareExportModal';
+import { CollaboratorAvatars } from '@/components/preview/CollaboratorAvatars';
+import { ProjectMemberView } from '@/hooks/useProjectCollaboration';
 import { ProjectVersion } from '@/lib/types';
 import { cn } from 'cn';
 
@@ -100,6 +103,15 @@ export interface PreviewToolbarProps {
   /** Callback on open in new tab button click */
   onOpenNewTab?: () => void;
 
+  /** Project identifier used for shareable viewer URLs */
+  projectId?: string;
+  /** Project display title shown inside the Share & Export modal */
+  projectTitle?: string;
+  /** Project owner + collaborators with real-time presence status */
+  collaborators?: ProjectMemberView[];
+  /** Name of another collaborator currently generating UI changes */
+  activeEditorName?: string | null;
+
   /** Callback on share button click */
   onShare?: () => void;
   /** Callback on publish button click */
@@ -135,6 +147,10 @@ export function PreviewToolbar({
   onRouteChange,
   onRefresh,
   onOpenNewTab,
+  projectId,
+  projectTitle,
+  collaborators = [],
+  activeEditorName,
   onShare,
   onPublish,
   versions,
@@ -150,6 +166,7 @@ export function PreviewToolbar({
   const [internalViewMode, setInternalViewMode] = React.useState<DeviceViewMode>('desktop');
   const [internalRoute, setInternalRoute] = React.useState<string>(routes[0]?.path || '/');
   const [isVersionDropdownOpen, setIsVersionDropdownOpen] = React.useState(false);
+  const [isShareModalOpen, setIsShareModalOpen] = React.useState(false);
 
   const activeTab = controlledTab ?? internalTab;
   const viewMode = controlledViewMode ?? internalViewMode;
@@ -477,21 +494,50 @@ export function PreviewToolbar({
       )}
 
 
-      {/* RIGHT SECTION: Mode-specific actions + Right actions */}
+      {/* RIGHT SECTION: Collaborator Avatars + Mode-specific actions + Right actions */}
       <div className="flex items-center gap-2 shrink-0">
+        {activeEditorName && (
+          <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-500/10 border border-cyan-400/25 text-[11px] font-medium text-cyan-300 shrink-0">
+            <span className="size-1.5 rounded-full bg-cyan-400 animate-pulse" />
+            <span className="max-w-28 truncate">{activeEditorName} editing</span>
+          </span>
+        )}
+
+        {collaborators.length > 0 && (
+          <CollaboratorAvatars
+            members={collaborators}
+            maxVisible={3}
+            className="hidden sm:flex mr-0.5"
+          />
+        )}
+
         {activeTab === 'preview' ? (
           <>
-            {/* Share button */}
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              onClick={onShare}
-              className="h-7.5 px-3.5 bg-gradient-to-b from-[#141926] to-[#0E121B] hover:from-[#192030] hover:to-[#121723] text-neutral-200 hover:text-white border border-white/[0.08] text-xs font-medium rounded-full transition-all cursor-pointer shadow-[0_2px_6px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.12),inset_0_-1px_0_rgba(0,0,0,0.35)] active:scale-95 select-none flex items-center gap-1.5"
-            >
-              <Share2 size={13} className="shrink-0 text-neutral-400 group-hover:text-white" />
-              <span>Share</span>
-            </Button>
+            {/* Share popup (Popover anchored to Share button) */}
+            <ShareExportPopup
+              open={isShareModalOpen}
+              onOpenChange={(nextOpen) => {
+                setIsShareModalOpen(nextOpen);
+                if (nextOpen) onShare?.();
+              }}
+              projectId={projectId}
+              projectTitle={projectTitle}
+              collaborators={collaborators}
+              trigger={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className={cn(
+                    'group h-7.5 px-3.5 bg-gradient-to-b from-[#141926] to-[#0E121B] hover:from-[#192030] hover:to-[#121723] text-neutral-200 hover:text-white border border-white/[0.08] text-xs font-medium rounded-full transition-all cursor-pointer shadow-[0_2px_6px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.12),inset_0_-1px_0_rgba(0,0,0,0.35)] active:scale-95 select-none flex items-center gap-1.5',
+                    isShareModalOpen && 'border-cyan-500/40 text-white ring-1 ring-cyan-500/30'
+                  )}
+                >
+                  <Share2 size={13} className="shrink-0 text-neutral-400 group-hover:text-white" />
+                  <span>Share</span>
+                </Button>
+              }
+            />
 
             {/* Publish button */}
             <Button

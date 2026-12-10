@@ -26,6 +26,10 @@ function PopoverContent({
   >) {
   return (
     <PopoverPrimitive.Portal>
+      <PopoverPrimitive.Backdrop
+        data-slot="popover-backdrop"
+        className="fixed inset-0 z-40 bg-transparent"
+      />
       <PopoverPrimitive.Positioner
         align={align}
         alignOffset={alignOffset}

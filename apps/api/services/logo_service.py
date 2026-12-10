@@ -240,50 +240,113 @@ def _sanitize_and_validate_svg(raw_text: str, seed_key: str) -> str | None:
     if shape_count < 2 or len(svg) > 6500:
         return None
 
-    # Validate strict XML well-formedness
+    # Validate strict XML well-formedness & basic viewBox (0..80) bounds
     try:
-        ET.fromstring(svg)
-    except ET.ParseError:
+        root = ET.fromstring(svg)
+        for el in root.iter():
+            tag = el.tag.split("}")[-1].lower()
+            if tag in ("circle", "ellipse"):
+                cx = float(el.attrib.get("cx", "40"))
+                cy = float(el.attrib.get("cy", "40"))
+                rx = float(el.attrib.get("rx", el.attrib.get("r", "0")))
+                ry = float(el.attrib.get("ry", el.attrib.get("r", "0")))
+                if cx - rx < -1.0 or cx + rx > 81.0 or cy - ry < -1.0 or cy + ry > 81.0:
+                    return None
+    except (ET.ParseError, ValueError):
         return None
 
     return svg
 
 
+_USER_LOGO_REQUEST_RE = re.compile(
+    r"\b(?:logo|brand\s*mark|brand\s*icon|app\s*icon|emblem|monogram|wordmark)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_special_logo_request(
+    user_request: str,
+    custom_prompt: str | None = None,
+    logo_concept: str = "",
+) -> str:
+    """
+    Returns a special logo instruction ONLY when the user actually asked for one
+    (either via explicit design-fork `custom_prompt` or mentioning logo/emblem/icon
+    in `user_request`). Never injects unsolicited synthesizer metaphors.
+    """
+    explicit = (custom_prompt or "").strip()
+    if explicit:
+        return explicit
+
+    req = (user_request or "").strip()
+    if req and _USER_LOGO_REQUEST_RE.search(req):
+        # Extract the specific sentence(s) mentioning the logo so Gemini sees the exact user ask
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+", req) if s.strip()]
+        logo_sentences = [s for s in sentences if _USER_LOGO_REQUEST_RE.search(s)]
+        if logo_sentences:
+            return " ".join(logo_sentences)[:360]
+        if logo_concept.strip():
+            return logo_concept.strip()[:360]
+    return ""
+
+
 def _generate_bespoke_geometric_svg(
     app_name: str,
     palette_theme: str,
-    logo_concept: str,
+    special_request: str,
     domain: str,
     user_request: str,
     primary: str,
     secondary: str,
     accent: str,
 ) -> str | None:
-    """Uses the fast flagship LLM to craft a unique, studio-grade geometric SVG emblem."""
+    """Uses Paid Gemini (`gemini-3.8-flash` -> `gemini-4-hydrogen`) to craft a brand-specific SVG mark."""
     try:
-        from models import coder_model
+        from models import build_chat_model
+
+        app_summary = (domain or user_request or "").strip()[:420]
+        theme_line = (palette_theme or "").strip()
+        palette_str = (
+            f"{theme_line} (primary={primary}, secondary={secondary}, accent={accent})"
+            if theme_line
+            else f"primary={primary}, secondary={secondary}, accent={accent}"
+        )
+        special_block = (
+            f"\nSpecial User Logo Request (follow closely): {special_request}"
+            if special_request
+            else ""
+        )
 
         prompt = (
-            f"Design a single bespoke, minimalist, studio-grade geometric brand mark SVG (Linear / Stripe / Vercel / Raycast craft) "
-            f"for the product below.\n\n"
-            f"Product Name: {app_name}\n"
-            f"Domain / Summary: {(domain or user_request)[:280]}\n"
-            f"Concept Hint: {logo_concept or 'Abstract geometric brand symbol evoking the product domain'}\n"
-            f"Brand Colors: primary={primary}, secondary={secondary}, accent={accent}\n\n"
-            f"STRICT REQUIREMENTS:\n"
+            f"Design an original, memorable, studio-grade vector brand logo SVG for this product.\n\n"
+            f"Brand Name: {app_name}\n"
+            f"App Summary: {app_summary}\n"
+            f"Theme & Palette: {palette_str}"
+            f"{special_block}\n\n"
+            f"DESIGN FREEDOM & CRAFT:\n"
+            f"- Let the brand name, product purpose, and theme palette drive a unique visual identity — e.g., a clever geometric vector monogram built from `<path>` curves/strokes around the brand's distinct letterform, a negative-space mark, or a tailored brand symbol.\n"
+            f"- Avoid generic clichés (do NOT default to generic lightning bolts, plain isometric cubes, or repetitive zig-zag pulse lines unless specifically requested).\n\n"
+            f"TECHNICAL SVG REQUIREMENTS:\n"
             f"1. Output ONLY raw valid `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 80 80\" width=\"80\" height=\"80\">...</svg>` — zero markdown fences, zero prose.\n"
-            f"2. Start with a crisp rounded square badge `<rect width=\"80\" height=\"80\" rx=\"20\" fill=\"url(#g1)\" />` (using a rich linearGradient from {primary} to {secondary} or a deep refined dark container with glowing {primary}/{accent} geometric paths).\n"
-            f"3. Inside the badge (safe area x=16..64, y=16..64), draw an iconic, instantly recognizable 3–6 shape geometric symbol (custom `<path>`, `<polygon>`, `<circle>`, `<ellipse>`) using clean mathematical symmetry, layered opacity/facets, and crisp strokes/fills.\n"
-            f"4. NEVER use `<text>`, letters, or initials. NEVER reference external URLs or scripts. Keep total SVG under 2200 characters."
+            f"2. Center the composition cleanly inside the 0..80 viewBox with comfortable breathing room (nothing clipped outside 0..80), styled so it reads crisply at 28px–40px in a navbar on this theme.\n"
+            f"3. Use pure vector geometry (`<path>`, `<circle>`, `<rect>`, `<polygon>`, `<ellipse>`, `<linearGradient>`). Do NOT use `<text>` tags (if crafting a lettermark, draw it as crisp `<path>` vector geometry), scripts, or external URLs. Keep total SVG under 2800 characters."
         )
-        response = coder_model.invoke([{"role": "user", "content": prompt}])
-        content = response.content if hasattr(response, "content") else str(response)
-        if isinstance(content, list):
-            content = "".join(
-                part.get("text", "") if isinstance(part, dict) else str(part)
-                for part in content
-            )
-        return _sanitize_and_validate_svg(str(content), f"{app_name}_{primary}_{secondary}")
+        for slug in ("gemini-3.8-flash", "gemini-4-hydrogen"):
+            try:
+                svg_llm = build_chat_model(slug, temperature=0.65, timeout=25, max_retries=0, max_tokens=1536)
+                response = svg_llm.invoke([{"role": "user", "content": prompt}])
+                content = response.content if hasattr(response, "content") else str(response)
+                if isinstance(content, list):
+                    content = "".join(
+                        part.get("text", "") if isinstance(part, dict) else str(part)
+                        for part in content
+                    )
+                validated = _sanitize_and_validate_svg(str(content), f"{app_name}_{primary}_{secondary}")
+                if validated:
+                    return validated
+            except Exception as model_err:
+                print(f"[LogoService] {slug} SVG attempt skipped ({str(model_err)[:120]})")
+        return None
     except Exception as err:
         print(f"[LogoService] Bespoke SVG LLM generation skipped ({err}); using parametric geometric mark.")
         return None
@@ -352,12 +415,16 @@ def generate_logo_image(
     secondary = _hex_color(selected_secondary, inferred_secondary)
     accent = _hex_color(selected_accent, inferred_accent)
 
-    concept_hint = (custom_prompt or logo_concept or "").strip()
+    special_request = _extract_special_logo_request(
+        user_request=user_request,
+        custom_prompt=custom_prompt,
+        logo_concept=logo_concept,
+    )
     t0 = time.time()
     svg = _generate_bespoke_geometric_svg(
         app_name=final_app_name,
         palette_theme=palette_theme,
-        logo_concept=concept_hint,
+        special_request=special_request,
         domain=domain,
         user_request=user_request,
         primary=primary,
@@ -365,7 +432,7 @@ def generate_logo_image(
         accent=accent,
     )
     source = "llm_geometric_svg"
-    archetype = _select_archetype(selected_archetype, f"{final_app_name} {domain} {user_request} {concept_hint}")
+    archetype = _select_archetype(selected_archetype, f"{final_app_name} {domain} {user_request} {special_request}")
     if not svg:
         svg = _parametric_emblem_svg(final_app_name, archetype, primary, secondary, accent)
         source = f"parametric_{archetype}"
@@ -373,11 +440,11 @@ def generate_logo_image(
     logo_url = _upload_logo_svg(project_id, svg)
     print(
         f"[LogoService] Bespoke SVG logo ready for '{final_app_name}' "
-        f"({source}, {primary}->{secondary}, {time.time() - t0:.2f}s)."
+        f"({source}, special_req={bool(special_request)}, {primary}->{secondary}, {time.time() - t0:.2f}s)."
     )
     return AwaitableDict({
         "logo_url": logo_url,
         "app_name": final_app_name,
-        "visual_metaphor": concept_hint or f"Bespoke geometric brand mark ({source}) for {final_app_name}",
-        "image_prompt": concept_hint or None,
+        "visual_metaphor": special_request or f"Bespoke brand mark ({source}) for {final_app_name}",
+        "image_prompt": special_request or None,
     })

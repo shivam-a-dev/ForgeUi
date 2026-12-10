@@ -6,6 +6,7 @@ Defines the multi-agent UI generation pipeline graph, wiring specialist nodes,
 code generation, rendering, and visual critique loops.
 """
 
+import os
 from langgraph.graph.state import END, START, StateGraph
 from config import get_settings
 from schemas import ForgeState, ProjectContext
@@ -28,6 +29,8 @@ from nodes import (
     visual_refiner_node,
     syntax_fixer_node,
     summary_node,
+    blueprint_setup_node,
+    builder_agent_node,
 )
 
 settings = get_settings()
@@ -36,36 +39,46 @@ settings = get_settings()
 
 builder = StateGraph(ForgeState, context_schema=ProjectContext)
 
-# Nodes
-builder.add_node("guardrail",      guardrail_node)
-builder.add_node("blocked",        blocked_node)
-builder.add_node("clarify",        clarify_node)
-builder.add_node("clarify_input",  clarify_input_node)
-builder.add_node("router",         router_node)
-builder.add_node("patch",          patch_node)
-builder.add_node("evolve",         evolve_node)
-builder.add_node("planner",        planner_node)
-builder.add_node("worker",         worker_node)
-builder.add_node("synthesize",     synthesize_node)
-builder.add_node("generate_logo",  generate_logo_node)
-builder.add_node("generate_code",  generate_code_node)
-builder.add_node("render_ui",      render_ui_node)
-builder.add_node("visual_critic",  visual_critic_node)
-builder.add_node("visual_refiner", visual_refiner_node)
-builder.add_node("syntax_fixer",   syntax_fixer_node)
-builder.add_node("summary",        summary_node)
+# Active Option B Production Engine Nodes
+builder.add_node("guardrail",       guardrail_node)
+builder.add_node("blocked",         blocked_node)
+builder.add_node("clarify",         clarify_node)
+builder.add_node("clarify_input",   clarify_input_node)
+builder.add_node("blueprint_setup", blueprint_setup_node)
+builder.add_node("builder_agent",   builder_agent_node)
+
+# Legacy pipeline nodes retained for checkpoint deserialization / FORGE_AGENT_MODE=false fallback
+builder.add_node("router",          router_node)
+builder.add_node("patch",           patch_node)
+builder.add_node("evolve",          evolve_node)
+builder.add_node("planner",         planner_node)
+builder.add_node("worker",          worker_node)
+builder.add_node("synthesize",      synthesize_node)
+builder.add_node("generate_logo",   generate_logo_node)
+builder.add_node("generate_code",   generate_code_node)
+builder.add_node("render_ui",       render_ui_node)
+builder.add_node("visual_critic",   visual_critic_node)
+builder.add_node("visual_refiner",  visual_refiner_node)
+builder.add_node("syntax_fixer",    syntax_fixer_node)
+builder.add_node("summary",         summary_node)
+
+def _route_after_logo(state: ForgeState) -> str:
+    use_agent = (os.getenv("FORGE_AGENT_MODE", "true") or "true").strip().lower() not in ("0", "false", "no", "off")
+    return "builder_agent" if use_agent else "generate_code"
+
 
 # Edges
 builder.add_edge(START, "guardrail")
+builder.add_edge("blueprint_setup", "builder_agent")
+builder.add_edge("builder_agent", "render_ui")
 builder.add_conditional_edges("planner", dispatch_task)
 builder.add_edge("worker", "synthesize")
 builder.add_edge("synthesize", "generate_logo")
-builder.add_edge("generate_logo", "generate_code")
-builder.add_edge("generate_code", "render_ui")          # Generate -> Render
-builder.add_edge("render_ui", "visual_critic")         # Render -> Critic
-builder.add_edge("syntax_fixer", "render_ui")          # Fast surgical syntax fix -> Re-render
-builder.add_edge("visual_refiner", "render_ui")        # Visual styling refinement -> Re-render
-# visual_critic uses Command to route to summary, visual_refiner, or syntax_fixer
+builder.add_conditional_edges("generate_logo", _route_after_logo, {"builder_agent": "builder_agent", "generate_code": "generate_code"})
+builder.add_edge("generate_code", "render_ui")          # Legacy Generate -> Render
+builder.add_edge("render_ui", "visual_critic")         # Render -> Adversarial Multi-Route Critic
+builder.add_edge("syntax_fixer", "render_ui")          # Legacy Syntax fix -> Re-render
+builder.add_edge("visual_refiner", "render_ui")        # Legacy Visual refinement -> Re-render
 builder.add_edge("summary", END)
 builder.add_edge("blocked", END)
 
@@ -147,4 +160,6 @@ __all__ = [
     "visual_refiner_node",
     "syntax_fixer_node",
     "summary_node",
+    "blueprint_setup_node",
+    "builder_agent_node",
 ]

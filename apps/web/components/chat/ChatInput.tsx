@@ -1,9 +1,9 @@
 // components/chat/ChatInput.tsx
 'use client';
 
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useMemo } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { Paperclip, Mic, ArrowUp, Square, ChevronDown, Loader2, Lock, Sparkles } from 'lucide-react';
+import { Paperclip, Mic, ArrowUp, Square, ChevronDown, Loader2, Lock, Sparkles, Link2, ExternalLink, FileText } from 'lucide-react';
 import { getUploadUrl, triggerIngestion } from '@/lib/api';
 import { useAuthProfile } from '@/hooks/useAuthProfile';
 import { useModelTierStore } from '@/store/modelTierStore';
@@ -13,13 +13,17 @@ import { useTypewriterPlaceholder } from '@/hooks/useTypewriterPlaceholder';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import { Tooltip } from '@/components/ui/tooltip';
 import { CommonDropdown } from '@/components/ui/common-dropdown';
+import { CommonDialog } from '@/components/ui/common-dialog';
 import { ImagePreviewModal } from '@/components/ui/image-preview-modal';
 import { ChatIconButton } from '@/components/chat/ChatIconButton';
-import { ChatAttachments } from '@/components/chat/ChatAttachments';
+import { ChatAttachments, type TextAttachmentMeta } from '@/components/chat/ChatAttachments';
 import { ModelTierSelector } from '@/components/chat/ModelTierSelector';
+import { splitTextWithUrls, extractUniqueUrls } from '@/components/chat/LinkifiedText';
 import { cn } from 'cn';
+
+const LARGE_PASTE_CHAR_THRESHOLD = 1200;
+const LARGE_PASTE_LINE_THRESHOLD = 20;
 
 interface ChatInputProps {
   projectId: string;
@@ -65,10 +69,17 @@ export default function ChatInput({
   };
 
   const [enlargedImage, setEnlargedImage] = useState<string | null>(null);
+  const [textPreviews, setTextPreviews] = useState<Record<string, TextAttachmentMeta>>({});
+  const [previewTextFile, setPreviewTextFile] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
   const { quotaExhausted, buildLimit, accessRequestStatus } = useAuthProfile();
   const setRequestModalOpen = useModelTierStore((s) => s.setRequestModalOpen);
+
+  const promptSegments = useMemo(() => splitTextWithUrls(prompt), [prompt]);
+  const detectedUrls = useMemo(() => extractUniqueUrls(prompt), [prompt]);
+  const hasPromptUrls = detectedUrls.length > 0;
 
   const uploadFileMutation = useMutation({
     mutationFn: async (file: File) => {
@@ -149,11 +160,63 @@ export default function ChatInput({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [mode, onModeChange, isGenerating, onStop]);
 
+  const syncBackdropScroll = () => {
+    if (backdropRef.current && textareaRef.current) {
+      backdropRef.current.scrollTop = textareaRef.current.scrollTop;
+      backdropRef.current.scrollLeft = textareaRef.current.scrollLeft;
+    }
+  };
+
+  useEffect(() => {
+    syncBackdropScroll();
+  }, [prompt]);
+
   const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     setPrompt(e.target.value);
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
       textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 160)}px`;
+    }
+    requestAnimationFrame(syncBackdropScroll);
+  };
+
+  const handleComposerPaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    const hasClipboardImage =
+      Boolean(items && Array.from(items).some((item) => item.type.startsWith('image/'))) ||
+      Boolean(e.clipboardData?.files && Array.from(e.clipboardData.files).some((f) => f.type.startsWith('image/')));
+
+    if (hasClipboardImage) {
+      await handlePaste(e);
+      return;
+    }
+
+    const pastedText = e.clipboardData?.getData('text/plain') || '';
+    if (!pastedText) return;
+
+    const lineCount = pastedText.split(/\r?\n/).length;
+    const isTooLarge =
+      pastedText.length >= LARGE_PASTE_CHAR_THRESHOLD ||
+      lineCount >= LARGE_PASTE_LINE_THRESHOLD ||
+      (prompt.length + pastedText.length > 2000 && pastedText.length >= 600);
+
+    if (isTooLarge && projectId) {
+      e.preventDefault();
+      e.stopPropagation();
+
+      const timestamp = new Date().toISOString().replace(/[-:T.]/g, '').slice(0, 14);
+      const filename = `pasted-text-${timestamp}.txt`;
+      const txtFile = new File([pastedText], filename, { type: 'text/plain;charset=utf-8' });
+
+      setTextPreviews((prev) => ({
+        ...prev,
+        [filename]: {
+          content: pastedText,
+          chars: pastedText.length,
+          lines: lineCount,
+        },
+      }));
+      uploadFileMutation.mutate(txtFile);
     }
   };
 
@@ -164,21 +227,37 @@ export default function ChatInput({
       return;
     }
     const trimmed = prompt.trim();
-    if (!trimmed || disabled || isUploading || isUploadingImage) return;
+    const hasAttachments = attachedFiles.length > 0;
+    if ((!trimmed && !hasAttachments) || disabled || isUploading || isUploadingImage) return;
 
-    onSend(trimmed, [...attachedFiles], mode);
+    const finalPrompt = trimmed || 'Build based on the attached file(s).';
+    onSend(finalPrompt, [...attachedFiles], mode);
     setPrompt('');
     setAttachedFiles([]);
+    setTextPreviews({});
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.name.toLowerCase().endsWith('.txt') || file.type === 'text/plain') {
+      file.text().then((content) => {
+        setTextPreviews((prev) => ({
+          ...prev,
+          [file.name]: {
+            content,
+            chars: content.length,
+            lines: content.split(/\r?\n/).length,
+          },
+        }));
+      }).catch(() => {});
+    }
     uploadFileMutation.mutate(file);
   };
 
-  const isSendDisabled = disabled || isUploading || isUploadingImage || !prompt.trim();
+  const canSend = Boolean(prompt.trim() || attachedFiles.length > 0);
+  const isSendDisabled = disabled || isUploading || isUploadingImage || !canSend;
 
   return (
     <div className={cn("relative p-4 shrink-0", className)}>
@@ -215,32 +294,93 @@ export default function ChatInput({
           accept=".pdf,.txt,.md,.json,.png,.jpg,.jpeg,.webp"
         />
 
-        {/* Attached files and pasted images */}
+        {/* Attached files, auto-.txt pastes, and pasted images */}
         <ChatAttachments
           files={attachedFiles}
           previewUrls={previewUrls}
+          textPreviews={textPreviews}
           isUploadingImage={isUploadingImage}
-          onRemove={(name) => setAttachedFiles((prev) => prev.filter((f) => f !== name))}
+          isUploadingDoc={isUploading}
+          onRemove={(name) => {
+            setAttachedFiles((prev) => prev.filter((f) => f !== name));
+            setTextPreviews((prev) => {
+              if (!(name in prev)) return prev;
+              const next = { ...prev };
+              delete next[name];
+              return next;
+            });
+          }}
           onEnlargeImage={setEnlargedImage}
+          onPreviewText={(name) => setPreviewTextFile(name)}
         />
 
-        {/* Textarea */}
-        <Textarea
-          ref={textareaRef}
-          value={prompt}
-          onChange={handleTextareaChange}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              handleSubmit(e);
-            }
-          }}
-          onPaste={handlePaste}
-          placeholder={placeholderText}
-          disabled={disabled || isUploading || isUploadingImage}
-          rows={1}
-          className="w-full bg-transparent border-0 ring-0 focus-visible:ring-0 focus-visible:border-0 shadow-none px-0 py-1 text-sm text-neutral-100 placeholder:text-neutral-500 resize-none min-h-[38px] max-h-[160px] leading-relaxed"
-        />
+        {/* Textarea with synchronized inline link-highlighting backdrop */}
+        <div className="relative w-full">
+          {hasPromptUrls && (
+            <div
+              ref={backdropRef}
+              aria-hidden="true"
+              className="pointer-events-none select-none absolute inset-0 overflow-hidden box-border font-sans px-0 py-1 text-sm leading-relaxed whitespace-pre-wrap break-words text-neutral-100"
+            >
+              {promptSegments.map((seg, idx) =>
+                seg.type === 'url' ? (
+                  <span
+                    key={idx}
+                    className="text-cyan-300 underline decoration-cyan-400/85 underline-offset-2 bg-cyan-500/15 rounded-[3px]"
+                  >
+                    {seg.value}
+                  </span>
+                ) : (
+                  <span key={idx}>{seg.value}</span>
+                )
+              )}
+              {prompt.endsWith('\n') ? '\n ' : null}
+            </div>
+          )}
+
+          <Textarea
+            ref={textareaRef}
+            value={prompt}
+            onChange={handleTextareaChange}
+            onScroll={syncBackdropScroll}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                handleSubmit(e);
+              }
+            }}
+            onPaste={handleComposerPaste}
+            placeholder={placeholderText}
+            disabled={disabled || isUploading || isUploadingImage}
+            rows={1}
+            className={cn(
+              "relative z-10 w-full box-border font-sans bg-transparent border-0 ring-0 focus-visible:ring-0 focus-visible:border-0 shadow-none rounded-none px-0 py-1 text-sm md:text-sm placeholder:text-neutral-500 resize-none min-h-[38px] max-h-[160px] leading-relaxed",
+              hasPromptUrls
+                ? "text-transparent caret-white selection:bg-cyan-500/35"
+                : "text-neutral-100"
+            )}
+          />
+        </div>
+
+        {/* Clickable link badges for detected URLs in composer */}
+        {detectedUrls.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+            {detectedUrls.slice(0, 3).map((link) => (
+              <a
+                key={link.href}
+                href={link.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-400/25 hover:border-cyan-400/45 px-2.5 py-0.5 text-[11px] font-medium text-cyan-300 transition-colors max-w-[260px]"
+                title={link.href}
+              >
+                <Link2 size={11} className="shrink-0 text-cyan-400" />
+                <span className="truncate">{link.label}</span>
+                <ExternalLink size={10} className="shrink-0 opacity-75" />
+              </a>
+            ))}
+          </div>
+        )}
 
         {/* Bottom Toolbar row */}
         <div className="flex items-center justify-between mt-2 pt-2 border-t border-white/[0.06]">
@@ -355,8 +495,8 @@ export default function ChatInput({
                 tooltip="Send prompt (Enter)"
                 icon={<ArrowUp size={15} className="stroke-[2.5]" />}
                 disabled={isSendDisabled}
-                active={Boolean(prompt.trim())}
-                variant={prompt.trim() ? "gradient" : "default"}
+                active={canSend}
+                variant={canSend ? "gradient" : "default"}
                 aria-label="Send prompt"
               />
             )}
@@ -370,6 +510,26 @@ export default function ChatInput({
         imageUrl={enlargedImage}
         onClose={() => setEnlargedImage(null)}
       />
+
+      {/* Pasted .txt content preview dialog */}
+      <CommonDialog
+        open={Boolean(previewTextFile && textPreviews[previewTextFile])}
+        onOpenChange={(open) => {
+          if (!open) setPreviewTextFile(null);
+        }}
+        title={previewTextFile || 'Pasted text'}
+        description={
+          previewTextFile && textPreviews[previewTextFile]
+            ? `${textPreviews[previewTextFile].chars.toLocaleString()} characters · ${textPreviews[previewTextFile].lines.toLocaleString()} lines`
+            : undefined
+        }
+        icon={<FileText size={16} className="text-cyan-400" />}
+        maxWidth="xl"
+      >
+        <pre className="max-h-[60vh] overflow-auto rounded-xl bg-[#0B0E14] border border-white/[0.08] p-4 text-xs font-mono text-neutral-200 whitespace-pre-wrap break-words leading-relaxed">
+          {previewTextFile ? textPreviews[previewTextFile]?.content : ''}
+        </pre>
+      </CommonDialog>
     </div>
   );
 }

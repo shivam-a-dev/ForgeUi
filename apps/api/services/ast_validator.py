@@ -1254,6 +1254,21 @@ export function cn(...inputs: any[]) {
     if missing_imp_repairs:
         issues.extend(missing_imp_repairs)
 
+    # 3.95. Deterministic Bare RGB-Triplet CSS Variable Color Healer (prevents invisible chart bars/fills)
+    repaired_files, rgb_var_repairs = heal_bare_rgb_css_var_colors(repaired_files)
+    if rgb_var_repairs:
+        issues.extend(rgb_var_repairs)
+
+    # 3.96. Deterministic Missing Root Provider & BrowserRouter -> HashRouter Healer
+    repaired_files, provider_repairs = heal_missing_root_providers_and_router(repaired_files)
+    if provider_repairs:
+        issues.extend(provider_repairs)
+
+    # 3.97. Deterministic Brand Logo Invert-Filter Healer (prevents solid white square logos)
+    repaired_files, logo_filter_repairs = heal_inverted_brand_logos(repaired_files)
+    if logo_filter_repairs:
+        issues.extend(logo_filter_repairs)
+
     # 4. Automated Dual-Theme Hygiene Sanitizer (ONLY when an actual dark/light toggle exists in the app)
     has_theme_toggle = any(
         isinstance(code, str)
@@ -1425,5 +1440,439 @@ def heal_broken_external_image_urls(
             repairs.append(
                 f"Replaced {file_replacements} unverified external image URL(s) in {fpath} with verified CDN assets"
             )
+
+    healed, dup_repairs = heal_duplicate_manifest_image_urls(healed, verified_assets=verified_assets)
+    if dup_repairs:
+        repairs.extend(dup_repairs)
+
+    return healed, repairs
+
+
+def heal_duplicate_manifest_image_urls(
+    files: dict[str, str],
+    verified_assets: list[dict] | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """
+    Deterministic anti-duplication guard for generated visual assets:
+    Detects when codegen repeats the exact same non-avatar manifest visual URL (either directly
+    or via an `ASSETS.<key>` object map) across multiple cards while other verified non-avatar
+    manifest visuals remain unused, and redistributes unused visuals so sibling cards get distinct imagery.
+    """
+    if not files or not verified_assets:
+        return files, []
+
+    visual_urls = [
+        a["url"] for a in verified_assets
+        if isinstance(a, dict) and a.get("url") and a.get("role") != "avatar"
+    ]
+    if len(visual_urls) < 2:
+        return files, []
+
+    healed = dict(files)
+    repairs: list[str] = []
+    code_paths = [fp for fp, c in healed.items() if isinstance(c, str) and fp.endswith((".ts", ".tsx", ".js", ".jsx"))]
+
+    # Pass 1: Detect constant asset map objects like `export const ASSETS = { heroStage: "url1", funnelStages: "url2", ... }`
+    # and redistribute repeated `ASSETS.<sameKey>` usages to unused keys in that same map.
+    asset_obj_re = re.compile(
+        r"(?:export\s+)?const\s+([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*\{([\s\S]{20,6000}?)\}\s*(?:as\s+const)?\s*;",
+    )
+    prop_url_re = re.compile(r"([A-Za-z_]\w*)\s*:\s*['\"](https?://[^'\"]+)['\"]")
+    visual_url_bases = {u.split("?")[0]: u for u in visual_urls}
+
+    for def_path in code_paths:
+        def_code = healed[def_path]
+        for obj_m in asset_obj_re.finditer(def_code):
+            obj_name = obj_m.group(1)
+            body = obj_m.group(2)
+            key_to_base: dict[str, str] = {}
+            for pm in prop_url_re.finditer(body):
+                k, u = pm.group(1), pm.group(2)
+                base = u.split("?")[0]
+                if base in visual_url_bases:
+                    key_to_base[k] = base
+            if len(key_to_base) < 2:
+                continue
+
+            # Count references to `obj_name.<key>` across the entire codebase
+            ref_counts: dict[str, int] = {k: 0 for k in key_to_base}
+            ref_pattern = re.compile(
+                rf"\b{re.escape(obj_name)}\.({'|'.join(re.escape(k) for k in key_to_base)})\b"
+            )
+            for fp in code_paths:
+                for rm in ref_pattern.finditer(healed[fp]):
+                    ref_counts[rm.group(1)] += 1
+
+            unused_keys = [k for k, cnt in ref_counts.items() if cnt == 0]
+            if not unused_keys:
+                continue
+
+            overused_keys = {k for k, cnt in ref_counts.items() if cnt >= 2}
+            if not overused_keys:
+                continue
+
+            seen_first: set[str] = set()
+            redistributed = 0
+            for fp in code_paths:
+                src = healed[fp]
+                if not unused_keys:
+                    break
+
+                def _swap_ref(rm: re.Match) -> str:
+                    nonlocal redistributed
+                    k = rm.group(1)
+                    if k not in overused_keys:
+                        return rm.group(0)
+                    if k not in seen_first:
+                        seen_first.add(k)
+                        return rm.group(0)
+                    if unused_keys:
+                        replacement_key = unused_keys.pop(0)
+                        redistributed += 1
+                        return f"{obj_name}.{replacement_key}"
+                    return rm.group(0)
+
+                updated_src = ref_pattern.sub(_swap_ref, src)
+                if updated_src != src:
+                    healed[fp] = updated_src
+
+            if redistributed:
+                repairs.append(
+                    f"Redistributed {redistributed} duplicate {obj_name}.* image reference(s) to unused verified manifest assets"
+                )
+
+    # Pass 2: Direct literal non-avatar manifest URLs repeated >= 2 times while other manifest URLs are unused
+    url_counts: dict[str, int] = {u: 0 for u in visual_urls}
+    for fp in code_paths:
+        src = healed[fp]
+        for u in visual_urls:
+            url_counts[u] += src.count(u)
+
+    unused_urls = [u for u, cnt in url_counts.items() if cnt == 0]
+    overused_urls = [u for u, cnt in url_counts.items() if cnt >= 2]
+    if unused_urls and overused_urls:
+        seen_url_first: set[str] = set()
+        direct_swaps = 0
+        for fp in code_paths:
+            src = healed[fp]
+            for u in overused_urls:
+                if not unused_urls or u not in src:
+                    continue
+                parts = src.split(u)
+                if len(parts) <= 1:
+                    continue
+                rebuilt = [parts[0]]
+                for chunk in parts[1:]:
+                    if u not in seen_url_first:
+                        seen_url_first.add(u)
+                        rebuilt.append(u)
+                    elif unused_urls:
+                        rebuilt.append(unused_urls.pop(0))
+                        direct_swaps += 1
+                    else:
+                        rebuilt.append(u)
+                    rebuilt.append(chunk)
+                src = "".join(rebuilt)
+            healed[fp] = src
+        if direct_swaps:
+            repairs.append(
+                f"Redistributed {direct_swaps} duplicate literal manifest image URL(s) to unused verified assets"
+            )
+
+    return healed, repairs
+
+
+_RGB_TRIPLET_DEF_RE = re.compile(
+    r"(--[a-zA-Z0-9_-]+)\s*:\s*(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})\s*;"
+)
+_CSS_VAR_ALIAS_RE = re.compile(
+    r"(--[a-zA-Z0-9_-]+)\s*:\s*var\(\s*(--[a-zA-Z0-9_-]+)\s*\)\s*;"
+)
+_BARE_VAR_USAGE_RE = re.compile(
+    r"(?P<prefix>\b(?:rgba?|hsla?)\s*\(\s*)?var\(\s*(?P<token>--[a-zA-Z0-9_-]+)\s*\)(?P<hex_alpha>[0-9a-fA-F]{2}(?=[\s,;'\"`)\]}]|$))?"
+)
+_WRAPPED_RGB_HEX_ALPHA_RE = re.compile(
+    r"rgb\(\s*var\(\s*(?P<token>--[a-zA-Z0-9_-]+)\s*\)\s*\)(?P<hex_alpha>[0-9a-fA-F]{2})(?=[\s,;'\"`)\]}]|$)"
+)
+_COLOR_TEMPLATE_HEX_ALPHA_RE = re.compile(
+    r"(?P<pre>[^\[]|^)\$\{(?P<expr>[^}`\n]*(?:\b(?:fill|color|colour|stroke|tint|accent|chart_?colors?)\b|\bCHART_COLORS\b[^}`\n]*))\}(?P<hex_alpha>[0-9a-fA-F]{2})(?=[\s,;)`]|$)",
+    re.IGNORECASE,
+)
+
+
+def _extract_rgb_triplet_css_tokens(files: dict[str, str]) -> set[str]:
+    """Parse CSS files (e.g. src/index.css) and return all custom properties defined as space-separated RGB triplets."""
+    tokens: set[str] = set()
+    aliases: list[tuple[str, str]] = []
+    for fp, content in files.items():
+        if not isinstance(content, str) or not fp.endswith(".css"):
+            continue
+        for m in _RGB_TRIPLET_DEF_RE.finditer(content):
+            r, g, b = int(m.group(2)), int(m.group(3)), int(m.group(4))
+            if 0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255:
+                tokens.add(m.group(1))
+        for m in _CSS_VAR_ALIAS_RE.finditer(content):
+            aliases.append((m.group(1), m.group(2)))
+    # Resolve 1-2 hops of CSS variable aliases (e.g. --ring: var(--primary);)
+    for _ in range(2):
+        for dst, src in aliases:
+            if src in tokens:
+                tokens.add(dst)
+    return tokens
+
+
+def heal_bare_rgb_css_var_colors(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """
+    Deterministically repairs invalid bare CSS custom property colors when `src/index.css`
+    defines tokens as space-separated RGB triplets (e.g. `--chart-1: 254 74 35;`):
+      1. Rewrites bare `var(--chart-1)` -> `rgb(var(--chart-1))` in JS/TS/JSX/TSX files
+         (bare `backgroundColor: 'var(--chart-1)'` is invalid CSS and renders transparent!).
+      2. Rewrites `var(--chart-1)33` or `rgb(var(--chart-1))33` -> `rgb(var(--chart-1) / 0.2)`.
+      3. Rewrites template-literal hex-alpha appends on color expressions like `${d.fill}33`
+         inside CSS values -> `color-mix(in srgb, ${d.fill} 20%, transparent)`, which works
+         universally for both `rgb(var(--...))` and hex colors.
+    """
+    if not files:
+        return files, []
+
+    rgb_tokens = _extract_rgb_triplet_css_tokens(files)
+    if not rgb_tokens:
+        return files, []
+
+    healed = dict(files)
+    repairs: list[str] = []
+
+    for fpath, code in list(healed.items()):
+        if not isinstance(code, str) or not fpath.endswith((".ts", ".tsx", ".js", ".jsx")):
+            continue
+
+        new_code = code
+        bare_count = 0
+        alpha_count = 0
+
+        if "var(--" in new_code:
+            def _fix_wrapped_alpha(m: re.Match) -> str:
+                nonlocal alpha_count
+                tok = m.group("token")
+                if tok not in rgb_tokens:
+                    return m.group(0)
+                alpha = round(int(m.group("hex_alpha"), 16) / 255.0, 2)
+                alpha_count += 1
+                return f"rgb(var({tok}) / {alpha})"
+
+            new_code = _WRAPPED_RGB_HEX_ALPHA_RE.sub(_fix_wrapped_alpha, new_code)
+
+            def _fix_bare_var(m: re.Match) -> str:
+                nonlocal bare_count, alpha_count
+                tok = m.group("token")
+                if tok not in rgb_tokens:
+                    return m.group(0)
+                if m.group("prefix"):
+                    return m.group(0)
+                hex_alpha = m.group("hex_alpha")
+                if hex_alpha:
+                    alpha = round(int(hex_alpha, 16) / 255.0, 2)
+                    alpha_count += 1
+                    return f"rgb(var({tok}) / {alpha})"
+                bare_count += 1
+                return f"rgb(var({tok}))"
+
+            new_code = _BARE_VAR_USAGE_RE.sub(_fix_bare_var, new_code)
+
+        # Heal `${d.fill}33` hex-alpha concatenations inside template literals (invalid when d.fill is rgb(var(...)))
+        if "${" in new_code and "`" in new_code:
+            def _fix_template_hex_alpha(m: re.Match) -> str:
+                nonlocal alpha_count
+                pre = m.group("pre")
+                expr = m.group("expr").strip()
+                pct = max(1, min(99, round(int(m.group("hex_alpha"), 16) * 100 / 255)))
+                alpha_count += 1
+                return f"{pre}color-mix(in srgb, ${{{expr}}} {pct}%, transparent)"
+
+            new_code = _COLOR_TEMPLATE_HEX_ALPHA_RE.sub(_fix_template_hex_alpha, new_code)
+
+        if new_code != code:
+            healed[fpath] = new_code
+            parts = []
+            if bare_count:
+                parts.append(f"wrapped {bare_count} bare RGB var(--*) -> rgb(var(--*))")
+            if alpha_count:
+                parts.append(f"repaired {alpha_count} hex-alpha suffix(es)")
+            repairs.append(f"Healed RGB-triplet CSS variable colors in {fpath}: {', '.join(parts)}")
+
+    return healed, repairs
+
+
+def heal_inverted_brand_logos(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """
+    Removes destructive Tailwind `brightness-0` / `invert` filter classes from `<img ...>` tags
+    rendering opaque full-bleed SVG brand logo badges (which otherwise crush the entire 80x80
+    rounded-square tile into a solid white box).
+    """
+    if not files:
+        return files, []
+
+    healed = dict(files)
+    repairs: list[str] = []
+    img_tag_re = re.compile(r"<img\b[^>]*>", re.IGNORECASE | re.DOTALL)
+    invert_cls_re = re.compile(r"\b(?:dark:)?(?:brightness-0|invert)\b")
+
+    for fp, code in list(healed.items()):
+        if not isinstance(code, str) or not fp.endswith((".tsx", ".jsx")):
+            continue
+        if "invert" not in code and "brightness-0" not in code:
+            continue
+
+        file_changed = False
+
+        def _fix_img(match: re.Match) -> str:
+            nonlocal file_changed
+            tag = match.group(0)
+            tag_low = tag.lower()
+            is_brand_logo = (
+                "assets/logo-" in tag_low
+                or "data:image/svg+xml" in tag_low
+                or "logo_url" in tag_low
+                or "logourl" in tag_low
+                or bool(re.search(r'\balt\s*=\s*["\'][^"\']*logo', tag_low))
+                or bool(re.search(r"\bsrc\s*=\s*\{[^}]*logo", tag_low))
+                or ("forge-ui-documents" in tag_low and ".svg" in tag_low)
+            )
+            if not is_brand_logo or not invert_cls_re.search(tag):
+                return tag
+            cleaned = invert_cls_re.sub("", tag)
+            cleaned = re.sub(r'className=(["\'])\s+', r'className=\1', cleaned)
+            cleaned = re.sub(r"\s{2,}", " ", cleaned)
+            if cleaned != tag:
+                file_changed = True
+            return cleaned
+
+        new_code = img_tag_re.sub(_fix_img, code)
+        if file_changed:
+            healed[fp] = new_code
+            repairs.append(f"Removed destructive brightness-0/invert filter from brand logo <img> in {fp}")
+
+    return healed, repairs
+
+
+def heal_missing_root_providers_and_router(files: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """
+    Deterministic runtime-crash preventer for `src/App.tsx`:
+      1. Detects exported React Context Providers (e.g. `StoreProvider`, `AppProvider`, `AuthProvider`)
+         whose paired hook (`useStore`, etc.) is called in the app or throws `must be used inside/within <Provider>`,
+         and if `src/App.tsx` forgot to mount `<Provider>`, automatically imports and wraps `App`'s JSX tree.
+      2. Rewrites `BrowserRouter` -> `HashRouter` in `src/App.tsx` so subpath-hosted preview bundles
+         (`/api/v1/preview/<id>/index.html`, `/share/<token>`) always match `/` routes cleanly.
+    """
+    if not files or not isinstance(files.get("src/App.tsx"), str):
+        return files, []
+
+    healed = dict(files)
+    repairs: list[str] = []
+    app_code = healed["src/App.tsx"]
+
+    # 1. BrowserRouter -> HashRouter (subpath preview safety)
+    if "BrowserRouter" in app_code and "react-router-dom" in app_code:
+        if "HashRouter" not in app_code:
+            app_code = re.sub(r"\bBrowserRouter\b", "HashRouter", app_code)
+            repairs.append("Rewrote BrowserRouter -> HashRouter in src/App.tsx for subpath preview compatibility")
+        else:
+            app_code = re.sub(r"<BrowserRouter\b", "<HashRouter", app_code)
+            app_code = re.sub(r"</BrowserRouter>", "</HashRouter>", app_code)
+            repairs.append("Switched <BrowserRouter> tags to <HashRouter> in src/App.tsx")
+
+    # 2. Missing root Context Provider detection (e.g. StoreProvider exported in src/lib/store.tsx but never mounted in App.tsx)
+    provider_def_re = re.compile(
+        r"export\s+(?:default\s+)?(?:function|const)\s+([A-Z][A-Za-z0-9]*Provider)\b"
+    )
+    must_inside_re = re.compile(
+        r"must\s+be\s+used\s+(?:inside|within)\s+(?:an?\s+)?([A-Z][A-Za-z0-9]*Provider)\b",
+        re.IGNORECASE,
+    )
+
+    all_non_provider_code = "\n".join(
+        c for fp, c in healed.items()
+        if isinstance(c, str) and fp.endswith((".tsx", ".ts", ".jsx", ".js"))
+    )
+
+    missing_providers: list[tuple[str, str]] = []  # (provider_name, import_spec)
+    for fp, code in healed.items():
+        if fp == "src/App.tsx" or not isinstance(code, str) or not fp.endswith((".tsx", ".jsx")):
+            continue
+        exported_providers = provider_def_re.findall(code)
+        if not exported_providers:
+            continue
+        required_by_error = {m.group(1) for m in must_inside_re.finditer(code)}
+        for prov in exported_providers:
+            # Skip already-mounted providers (in App.tsx or main.tsx or index.tsx)
+            if re.search(rf"<{re.escape(prov)}\b", app_code):
+                continue
+            main_code = (healed.get("src/main.tsx") or "") + (healed.get("src/index.tsx") or "")
+            if re.search(rf"<{re.escape(prov)}\b", main_code):
+                continue
+            # Also skip if mounted in another wrapper component (e.g. Layout.tsx)
+            mounted_elsewhere = any(
+                fp2 != fp and isinstance(c2, str) and bool(re.search(rf"<{re.escape(prov)}\b", c2))
+                for fp2, c2 in healed.items()
+                if fp2.endswith((".tsx", ".jsx"))
+            )
+            if mounted_elsewhere:
+                continue
+
+            # Check if this provider is actually required (throws "must be used inside Provider" or paired hook is called)
+            base_stem = prov[:-len("Provider")]  # e.g. "Store" from "StoreProvider"
+            paired_hook_used = bool(
+                base_stem and re.search(rf"\buse{re.escape(base_stem)}\s*\(", all_non_provider_code)
+            )
+            if prov in required_by_error or paired_hook_used:
+                # Only auto-wrap providers that take `{ children }` without other required props
+                if re.search(rf"{re.escape(prov)}\s*\(\s*\{{\s*children\b", code) or "children: React.ReactNode" in code or "children: ReactNode" in code:
+                    import_spec = "@/" + re.sub(r"^src/", "", re.sub(r"\.(?:tsx|ts|jsx|js)$", "", fp))
+                    missing_providers.append((prov, import_spec))
+
+    if missing_providers:
+        # Inject missing provider imports at top of src/App.tsx
+        import_lines = []
+        for prov, spec in missing_providers:
+            if not re.search(rf"\b{re.escape(prov)}\b", app_code):
+                import_lines.append(f'import {{ {prov} }} from "{spec}";')
+        if import_lines:
+            app_code = "\n".join(import_lines) + "\n" + app_code
+
+        # Wrap the JSX returned by App() (preferably inside <ErrorBoundary> if present, or around the root JSX)
+        open_tags = "".join(f"<{prov}>" for prov, _ in missing_providers)
+        close_tags = "".join(f"</{prov}>" for prov, _ in reversed(missing_providers))
+
+        wrapped = False
+        # Prefer wrapping right inside <ErrorBoundary>...</ErrorBoundary> so ErrorBoundary catches provider errors too
+        eb_m = re.search(r"(<ErrorBoundary\b[^>]*>)([\s\S]*?)(</ErrorBoundary>)", app_code)
+        if eb_m:
+            app_code = (
+                app_code[: eb_m.start(2)]
+                + f"\n      {open_tags}"
+                + eb_m.group(2)
+                + f"      {close_tags}\n    "
+                + app_code[eb_m.end(2) :]
+            )
+            wrapped = True
+        else:
+            # Wrap <HashRouter>...</HashRouter> or <Routes>...</Routes>
+            router_m = re.search(r"(<(?:HashRouter|BrowserRouter|MemoryRouter)\b[^>]*>[\s\S]*?</(?:HashRouter|BrowserRouter|MemoryRouter)>)", app_code)
+            if router_m:
+                app_code = (
+                    app_code[: router_m.start(1)]
+                    + f"{open_tags}\n      "
+                    + router_m.group(1)
+                    + f"\n    {close_tags}"
+                    + app_code[router_m.end(1) :]
+                )
+                wrapped = True
+
+        if wrapped:
+            names = ", ".join(p for p, _ in missing_providers)
+            repairs.append(f"Auto-wrapped src/App.tsx with missing root Context Provider(s): {names}")
+
+    if app_code != healed["src/App.tsx"]:
+        healed["src/App.tsx"] = app_code
 
     return healed, repairs

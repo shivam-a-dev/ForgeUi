@@ -35,7 +35,7 @@ async def generate_ui(
     Initiates or attaches to a background generation run.
     Execution continues in the background independently of the HTTP connection.
     """
-    await assert_project_access(payload.project_id, current_user)
+    await assert_project_access(payload.project_id, current_user, required_role="editor")
     requested_tier = payload.model_tier or "free"
     if requested_tier == "pro" and not current_user.pro_access:
         raise HTTPException(
@@ -119,7 +119,7 @@ async def stop_project_generation(
     """
     Stops an ongoing background generation for the specified project.
     """
-    await assert_project_access(project_id, current_user)
+    await assert_project_access(project_id, current_user, required_role="editor")
     stopped = await run_manager.stop_run(project_id)
     return {"project_id": project_id, "stopped": stopped}
 
@@ -132,7 +132,7 @@ async def stop_generation(
     """
     Alternative endpoint to stop an ongoing generation using a JSON body.
     """
-    await assert_project_access(payload.project_id, current_user)
+    await assert_project_access(payload.project_id, current_user, required_role="editor")
     stopped = await run_manager.stop_run(payload.project_id)
     return {"project_id": payload.project_id, "stopped": stopped}
 
@@ -194,7 +194,7 @@ async def resume_generation(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
     target_project_id = project_id or body.project_id
-    await assert_project_access(target_project_id, current_user)
+    await assert_project_access(target_project_id, current_user, required_role="editor")
     answer_text = body.answer or body.prompt or ""
     effective_tier = None
     if not current_user.pro_access:

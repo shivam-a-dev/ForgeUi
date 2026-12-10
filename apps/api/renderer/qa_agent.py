@@ -88,20 +88,64 @@ def _select_nav_targets(nav_links: list[dict], max_targets: int = 6) -> tuple[li
     return secondary, home_link
 
 
-def _find_scoped_target(nav_links: list[dict], user_request: str) -> dict | None:
-    """For narrow 1-2 file patches, locate the specific nav link named in the request."""
-    req_low = (user_request or "").lower()
+_GENERIC_NAV_WORDS = {
+    "page", "view", "list", "main", "panel", "screen", "section", "menu", "item", "tab", "workspace",
+}
+
+
+def _find_scoped_targets(
+    nav_links: list[dict],
+    user_request: str,
+    repair_instructions: str = "",
+    max_targets: int = 2,
+) -> list[dict]:
+    """
+    For narrow 1-2 file patches, locate the specific nav link(s) matching the request,
+    changed file paths (e.g. `src/pages/Settings.tsx`), or critic repair instructions.
+    """
+    search_text = f"{user_request or ''}\n{repair_instructions or ''}".lower()
+    if not search_text.strip():
+        return []
+
+    scored: list[tuple[int, dict]] = []
+    seen: set[str] = set()
     for link in nav_links or []:
         text = (link.get("text") or "").strip()
         selector = (link.get("selector") or "").strip()
+        href = (link.get("href") or "").strip().lower()
         if not text or not selector or len(text) > 32:
             continue
         low = text.lower()
-        if low in _HOME_NAV_LABELS or any(kw in low for kw in _SKIP_NAV_KEYWORDS):
+        if low in seen or low in _HOME_NAV_LABELS or any(kw in low for kw in _SKIP_NAV_KEYWORDS):
             continue
-        if len(low) >= 4 and low in req_low:
-            return {"text": text, "selector": selector}
-    return None
+        seen.add(low)
+
+        score = 0
+        # 1. Exact full label match (highest priority)
+        if len(low) >= 4 and low in search_text:
+            score = max(score, 3)
+        # 2. Route/href segment match (e.g., href="#/settings" -> "settings" in "src/pages/settings.tsx")
+        if href:
+            href_seg = re.sub(r"^[#/]+", "", href).split("/")[0].split("?")[0].strip()
+            if len(href_seg) >= 4 and href_seg in search_text:
+                score = max(score, 2)
+        # 3. Meaningful word match for multi-word labels (e.g., "Workspace Settings" -> "settings")
+        if score == 0:
+            words = [w for w in re.findall(r"[a-z0-9]+", low) if len(w) >= 4 and w not in _GENERIC_NAV_WORDS]
+            if any(w in search_text for w in words):
+                score = 1
+
+        if score > 0:
+            scored.append((score, {"text": text, "selector": selector}))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in scored[:max_targets]]
+
+
+def _find_scoped_target(nav_links: list[dict], user_request: str, repair_instructions: str = "") -> dict | None:
+    """Backward-compatible single-target helper."""
+    matches = _find_scoped_targets(nav_links, user_request, repair_instructions, max_targets=1)
+    return matches[0] if matches else None
 
 
 def _return_to_initial_view(agent: BrowserAgent, initial_hash: str, home_link: dict | None) -> None:
@@ -240,6 +284,10 @@ def _execute_full_route_audit(
             qa_issues.append(f"Broken logo images detected: {len(initial_dom['broken_logos'])}")
         if initial_dom.get("broken_images"):
             qa_issues.append(f"Broken images detected: {len(initial_dom['broken_images'])}")
+        for d_iss in initial_dom.get("duplicate_image_issues", []):
+            qa_issues.append(f"Duplicate card image detected: {d_iss}")
+        for c_iss in initial_dom.get("chart_issues", []):
+            qa_issues.append(f"Invisible/broken chart on initial view: {c_iss}")
         _record_geometry_issues("initial_state", initial_geo, qa_issues, is_initial=True)
         _record_axe_issues("initial_state", axe_initial, qa_issues)
     except Exception as dom_err:
@@ -294,29 +342,30 @@ def _execute_full_route_audit(
     detail_checked = False
 
     if scoped_follow_up:
-        scoped_target = _find_scoped_target(nav_links, user_request)
-        if scoped_target:
-            try:
-                agent.click(scoped_target["selector"], wait_ms=550, label=f"Inspecting {scoped_target['text']}")
-                err_after = agent.get_render_error()
-                if err_after:
-                    agent.screenshot("error_after_click")
-                    qa_issues.append(f"Render error after opening '{scoped_target['text']}': {err_after}")
-                else:
-                    slug = _slugify(scoped_target["text"])
-                    shot = agent.screenshot(f"nav_{slug}")
-                    visited_views.append(scoped_target["text"])
-                    sub_dom = agent.inspect_dom()
-                    sub_geo = agent.audit_ui_geometry()
-                    dom_reports.append({"state": f"nav_{slug}", "geometry_audit": sub_geo, **sub_dom})
-                    _record_geometry_issues(scoped_target["text"], sub_geo, qa_issues)
-                    for issue in sub_dom.get("duplicate_shell_issues", []):
-                        qa_issues.append(f"Duplicate navigation shell on '{scoped_target['text']}': {issue}")
-                    sub_contrast = agent.audit_pixel_contrast(shot.get("b64", ""))
-                    if sub_contrast.get("checked_count", 0) > 0:
-                        dom_reports.append({"state": f"nav_{slug}_contrast", "contrast_audit": sub_contrast})
-            except Exception as nav_err:
-                print(f"[QAAudit] Scoped navigation note: {nav_err}")
+        scoped_targets = _find_scoped_targets(nav_links, user_request, repair_instructions, max_targets=2)
+        if scoped_targets:
+            for scoped_target in scoped_targets:
+                try:
+                    agent.click(scoped_target["selector"], wait_ms=550, label=f"Inspecting {scoped_target['text']}")
+                    err_after = agent.get_render_error()
+                    if err_after:
+                        agent.screenshot("error_after_click")
+                        qa_issues.append(f"Render error after opening '{scoped_target['text']}': {err_after}")
+                    else:
+                        slug = _slugify(scoped_target["text"])
+                        shot = agent.screenshot(f"nav_{slug}")
+                        visited_views.append(scoped_target["text"])
+                        sub_dom = agent.inspect_dom()
+                        sub_geo = agent.audit_ui_geometry()
+                        dom_reports.append({"state": f"nav_{slug}", "geometry_audit": sub_geo, **sub_dom})
+                        _record_geometry_issues(scoped_target["text"], sub_geo, qa_issues)
+                        for issue in sub_dom.get("duplicate_shell_issues", []):
+                            qa_issues.append(f"Duplicate navigation shell on '{scoped_target['text']}': {issue}")
+                        sub_contrast = agent.audit_pixel_contrast(shot.get("b64", ""))
+                        if sub_contrast.get("checked_count", 0) > 0:
+                            dom_reports.append({"state": f"nav_{slug}_contrast", "contrast_audit": sub_contrast})
+                except Exception as nav_err:
+                    print(f"[QAAudit] Scoped navigation note: {nav_err}")
         elif not agent.screenshots:
             shot = agent.screenshot("initial_state")
             try:
