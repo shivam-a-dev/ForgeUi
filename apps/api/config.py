@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     smtp_user: str | None = None
     smtp_pass: SecretStr | None = None
 
+    # Optional GitHub Sync OAuth Integration
+    github_client_id: str | None = None
+    github_client_secret: SecretStr | None = None
+    github_token_encryption_key: SecretStr | None = None
+    github_redirect_uri: str | None = None
+
     @property
     def supabase_service_role_key(self) -> SecretStr:
         return self.supabase_secret_key

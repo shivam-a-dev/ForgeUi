@@ -16,7 +16,8 @@ import re
 import secrets
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from supabase import create_client
 
@@ -28,6 +29,11 @@ from services.ast_validator import (
     heal_missing_relative_imports,
 )
 from services.email_service import send_collaborator_invite_email
+from services.export_service import (
+    build_project_zip_bytes,
+    build_standalone_html_bytes,
+    slugify_project_filename,
+)
 from services.vite_builder import build_vite_bundle
 
 router = APIRouter()
@@ -341,34 +347,169 @@ async def remove_project_collaborator(
     return await asyncio.to_thread(_delete)
 
 
-def _extract_latest_artifact_from_messages_sync(project_id: str) -> dict[str, Any]:
-    """Loads the latest active generated_files, react_code, dependencies, and routes from public.messages."""
+def _extract_latest_artifact_from_messages_sync(
+    project_id: str,
+    turn_id: str | None = None,
+) -> dict[str, Any]:
+    """Loads active (or specific `turn_id`) generated_files, react_code, dependencies, and routes from public.messages."""
     res = (
         supabase.table("messages")
         .select("id, role, metadata, created_at")
         .eq("project_id", project_id)
         .eq("role", "assistant")
         .order("created_at", desc=True)
-        .limit(25)
+        .limit(40 if turn_id else 25)
         .execute()
     )
     rows = res.data or []
-    for row in rows:
+    clean_tid = (turn_id or "").strip()
+
+    def _row_to_artifact(row: dict[str, Any]) -> dict[str, Any] | None:
         meta = row.get("metadata") or {}
         if not isinstance(meta, dict):
-            continue
+            return None
         files = meta.get("generated_files")
         react_code = meta.get("react_code")
         if (isinstance(files, dict) and files) or (isinstance(react_code, str) and react_code.strip()):
             bp = meta.get("blueprint") or {}
             routes = meta.get("routes") or (bp.get("routes") if isinstance(bp, dict) else None) or []
             return {
-                "generated_files": files if isinstance(files, dict) else {"src/App.tsx": react_code},
+                "generated_files": files if isinstance(files, dict) and files else {"src/App.tsx": react_code},
                 "generated_dependencies": meta.get("generated_dependencies") or {},
                 "routes": routes,
                 "updated_at": row.get("created_at"),
             }
+        return None
+
+    if clean_tid:
+        for row in rows:
+            meta = row.get("metadata") or {}
+            if not isinstance(meta, dict):
+                continue
+            if str(meta.get("turn_id") or "") == clean_tid or str(row.get("id") or "") == clean_tid:
+                art = _row_to_artifact(row)
+                if art:
+                    return art
+
+    for row in rows:
+        art = _row_to_artifact(row)
+        if art:
+            return art
     return {}
+
+
+async def _resolve_project_artifact(project_id: str, created_at: Any = None, turn_id: str | None = None) -> dict[str, Any]:
+    artifact = await asyncio.to_thread(_extract_latest_artifact_from_messages_sync, project_id, turn_id)
+    if artifact.get("generated_files"):
+        return artifact
+
+    # Fallback to in-memory RunManager cache if run just finished or hasn't persisted
+    try:
+        from services.run_manager import run_manager
+        run = run_manager._runs.get(project_id)
+        if run and (run.final_generated_files or run.final_react_code):
+            return {
+                "generated_files": dict(run.final_generated_files) if run.final_generated_files else {"src/App.tsx": run.final_react_code},
+                "generated_dependencies": dict(run.final_generated_dependencies or {}),
+                "routes": list(run.final_routes or []),
+                "updated_at": created_at,
+            }
+    except Exception:
+        pass
+
+    # Fallback to LangGraph checkpointer state if messages didn't persist generated_files
+    try:
+        from graph import get_graph
+
+        app = await get_graph()
+        state = await asyncio.wait_for(
+            app.aget_state({"configurable": {"thread_id": f"thread-{project_id}"}}),
+            timeout=2.5,
+        )
+        vals = (state.values or {}) if state else {}
+        files = vals.get("generated_files")
+        react_code = vals.get("react_code")
+        if (isinstance(files, dict) and files) or react_code:
+            return {
+                "generated_files": files if isinstance(files, dict) and files else {"src/App.tsx": react_code},
+                "generated_dependencies": vals.get("generated_dependencies") or {},
+                "routes": vals.get("routes") or (vals.get("blueprint") or {}).get("routes") or [],
+                "updated_at": created_at,
+            }
+    except Exception as err:
+        print(f"[share] Checkpointer fallback skipped: {err}")
+
+    return {}
+
+
+@router.get("/projects/{project_id}/export/zip")
+async def export_project_zip(
+    project_id: str,
+    turn_id: str | None = Query(default=None),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Exports the complete runnable Vite + React + TypeScript + Tailwind repository as a `.zip` archive."""
+    project = await assert_project_access(project_id, current_user, required_role="viewer")
+    artifact = await _resolve_project_artifact(project_id, project.get("created_at"), turn_id=turn_id)
+    files = artifact.get("generated_files") or {}
+    if not files:
+        raise HTTPException(status_code=404, detail="No generated source files found to export.")
+
+    title = project.get("title") or "ForgeUI Prototype"
+    try:
+        zip_bytes = await asyncio.to_thread(
+            build_project_zip_bytes,
+            files,
+            artifact.get("generated_dependencies") or {},
+            title,
+        )
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=f"Failed to package project ZIP: {err}")
+
+    filename = f"{slugify_project_filename(title)}.zip"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/projects/{project_id}/export/html")
+async def export_project_standalone_html(
+    project_id: str,
+    turn_id: str | None = Query(default=None),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    """Compiles and exports the prototype as a single self-contained standalone `.html` file."""
+    project = await assert_project_access(project_id, current_user, required_role="viewer")
+    artifact = await _resolve_project_artifact(project_id, project.get("created_at"), turn_id=turn_id)
+    files = artifact.get("generated_files") or {}
+    if not files:
+        raise HTTPException(status_code=404, detail="No generated source files found to export.")
+
+    title = project.get("title") or "ForgeUI Prototype"
+    try:
+        html_bytes = await asyncio.to_thread(
+            build_standalone_html_bytes,
+            files,
+            artifact.get("generated_dependencies") or {},
+            title,
+        )
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=f"Failed to compile standalone HTML: {err}")
+
+    filename = f"{slugify_project_filename(title)}.html"
+    return Response(
+        content=html_bytes,
+        media_type="text/html; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("/share/{share_token}")
@@ -401,30 +542,7 @@ async def get_public_shared_project(share_token: str):
         )
 
     project_id = str(project["id"])
-    artifact = await asyncio.to_thread(_extract_latest_artifact_from_messages_sync, project_id)
-
-    # Fallback to LangGraph checkpointer state if messages didn't persist generated_files
-    if not artifact.get("generated_files"):
-        try:
-            from graph import get_graph
-
-            app = await get_graph()
-            state = await asyncio.wait_for(
-                app.aget_state({"configurable": {"thread_id": f"thread-{project_id}"}}),
-                timeout=2.5,
-            )
-            vals = (state.values or {}) if state else {}
-            files = vals.get("generated_files")
-            react_code = vals.get("react_code")
-            if (isinstance(files, dict) and files) or react_code:
-                artifact = {
-                    "generated_files": files if isinstance(files, dict) and files else {"src/App.tsx": react_code},
-                    "generated_dependencies": vals.get("generated_dependencies") or {},
-                    "routes": vals.get("routes") or (vals.get("blueprint") or {}).get("routes") or [],
-                    "updated_at": project.get("created_at"),
-                }
-        except Exception as err:
-            print(f"[share] Checkpointer fallback skipped: {err}")
+    artifact = await _resolve_project_artifact(project_id, project.get("created_at"))
 
     # Resolve owner display name
     def _owner_name():

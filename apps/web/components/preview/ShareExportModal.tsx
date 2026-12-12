@@ -11,7 +11,6 @@ import {
   Eye,
   FileCode2,
   FolderArchive,
-  GitBranch,
   Globe,
   Link2,
   Loader2,
@@ -23,9 +22,9 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
-import githubIconAsset from '../../../../docs/assets/github.svg';
 import {
   CollaboratorRole,
+  downloadProjectExport,
   getProjectShareSettings,
   inviteProjectCollaborator,
   ProjectShareSettings,
@@ -38,20 +37,19 @@ import {
   ProjectMemberView,
 } from '@/hooks/useProjectCollaboration';
 import { MemberAvatar } from '@/components/preview/CollaboratorAvatars';
+import { GitHubLogoIcon, GitHubSyncPanel } from '@/components/preview/GitHubSyncPanel';
 import { CommonPopover } from '@/components/ui/common-popover';
 import { CommonTabs, TabOption } from '@/components/ui/common-tabs';
 import { CommonCard } from '@/components/ui/common-card';
 import { CommonSelect } from '@/components/ui/common-select';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Input } from '@/components/ui/input';
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
 import { Switch } from '@/components/ui/switch';
-import { Separator } from '@/components/ui/separator';
 import { Tooltip } from '@/components/ui/tooltip';
 import { cn } from 'cn';
 
-export type SharePopupTab = 'share' | 'export';
+export type SharePopupTab = 'share' | 'export' | 'github';
 
 export interface ShareExportPopupProps {
   open: boolean;
@@ -59,6 +57,7 @@ export interface ShareExportPopupProps {
   trigger: React.ReactElement;
   projectId?: string;
   projectTitle?: string;
+  activeTurnId?: string | null;
   initialTab?: SharePopupTab;
   collaborators?: ProjectMemberView[];
 }
@@ -66,24 +65,13 @@ export interface ShareExportPopupProps {
 const POPUP_TABS: TabOption<SharePopupTab>[] = [
   { value: 'share', label: 'Share', icon: <Users className="size-3.5" /> },
   { value: 'export', label: 'Export', icon: <Download className="size-3.5" /> },
+  { value: 'github', label: 'GitHub', icon: <GitHubLogoIcon className="size-3.5" /> },
 ];
 
 const ROLE_OPTIONS: { value: CollaboratorRole; label: string }[] = [
   { value: 'editor', label: 'Editor' },
   { value: 'viewer', label: 'Viewer' },
 ];
-
-const VISIBILITY_OPTIONS: { value: 'private' | 'public'; label: string }[] = [
-  { value: 'private', label: 'Private' },
-  { value: 'public', label: 'Public' },
-];
-
-const GITHUB_ICON_SRC =
-  typeof githubIconAsset === 'string' ? githubIconAsset : githubIconAsset.src;
-
-function GitHubSvgIcon({ className }: { className?: string }) {
-  return <img src={GITHUB_ICON_SRC} alt="GitHub" className={className} />;
-}
 
 const EXPORT_ITEMS = [
   {
@@ -108,21 +96,7 @@ const EXPORT_ITEMS = [
     accent: 'bg-cyan-500/15 border-cyan-400/25 text-cyan-300',
     textAccent: 'text-cyan-300',
   },
-  {
-    id: 'github' as const,
-    title: 'GitHub',
-    badge: 'Repo',
-    actionLabel: 'GitHub',
-    description: 'Create a repository and push this codebase to GitHub.',
-    icon: GitHubSvgIcon,
-    actionIcon: GitHubSvgIcon,
-    accent: 'bg-white/[0.07] border-white/[0.12] text-white',
-    textAccent: 'text-neutral-300',
-  },
 ];
-
-const slugify = (s?: string) =>
-  (s || 'forgeui-prototype').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 42) || 'forgeui-prototype';
 
 export function ShareExportPopup({
   open,
@@ -130,6 +104,7 @@ export function ShareExportPopup({
   trigger,
   projectId,
   projectTitle = 'Untitled Prototype',
+  activeTurnId = null,
   initialTab = 'share',
   collaborators: liveMembers,
 }: ShareExportPopupProps) {
@@ -139,9 +114,6 @@ export function ShareExportPopup({
   const [inviteEmail, setInviteEmail] = React.useState('');
   const [inviteRole, setInviteRole] = React.useState<CollaboratorRole>('editor');
   const [copied, setCopied] = React.useState(false);
-  const [githubOpen, setGithubOpen] = React.useState(false);
-  const [repoName, setRepoName] = React.useState(() => slugify(projectTitle));
-  const [repoVisibility, setRepoVisibility] = React.useState<'private' | 'public'>('private');
   const [notice, setNotice] = React.useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const flashNotice = React.useCallback((text: string, type: 'ok' | 'err' = 'ok') => {
@@ -159,9 +131,8 @@ export function ShareExportPopup({
   React.useEffect(() => {
     if (!open) return;
     setActiveTab(initialTab);
-    setRepoName(slugify(projectTitle));
     setNotice(null);
-  }, [open, initialTab, projectTitle]);
+  }, [open, initialTab]);
 
   const isOwner = (settings?.access_role ?? 'owner') === 'owner';
   const publicEnabled = Boolean(settings?.public_share_enabled);
@@ -303,6 +274,26 @@ export function ShareExportPopup({
     try { await navigator.clipboard?.writeText(shareUrl); } catch {}
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleExportDownload = async (format: 'zip' | 'html') => {
+    if (!projectId) {
+      flashNotice('Open a generated project first before exporting.', 'err');
+      return;
+    }
+    const actionKey = `export-${format}`;
+    setBusyAction(actionKey);
+    try {
+      const filename = await downloadProjectExport(projectId, format, {
+        turnId: activeTurnId,
+        fallbackTitle: projectTitle,
+      });
+      flashNotice(`Downloaded ${filename}`);
+    } catch (err) {
+      flashNotice(err instanceof Error ? err.message : `Failed to export ${format.toUpperCase()}`, 'err');
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   return (
@@ -447,8 +438,8 @@ export function ShareExportPopup({
             )}
           </CommonCard>
         </div>
-      ) : (
-        /* Export Options (ZIP, Standalone HTML, GitHub) */
+      ) : activeTab === 'export' ? (
+        /* Export Options (ZIP, Standalone HTML) */
         <div className="space-y-2.5">
           {EXPORT_ITEMS.map(({ id, title, badge, actionLabel, description, icon: Icon, actionIcon: ActionIcon, accent, textAccent }) => (
             <CommonCard key={id} size="sm" className="rounded-xl bg-[#0B0F1A] ring-1 ring-white/[0.08] hover:ring-white/[0.14] py-0 gap-0 transition-all" contentClassName="p-3.5 space-y-3">
@@ -469,38 +460,34 @@ export function ShareExportPopup({
                 </div>
                 <Button
                   type="button"
-                  variant={id === 'github' ? (githubOpen ? 'ghost' : 'gradient') : 'outline'}
+                  variant="outline"
                   size="xs"
-                  onClick={() => (id === 'github' ? setGithubOpen((v) => !v) : flashNotice(`${title} UI ready`))}
-                  className={cn('h-8 px-3 rounded-xl text-xs font-medium shrink-0 cursor-pointer gap-1.5', id !== 'github' && 'bg-[#141A29] hover:bg-[#1B2336] border-white/[0.1] text-white')}
+                  disabled={busyAction !== null || !projectId}
+                  onClick={() => handleExportDownload(id)}
+                  className="h-8 px-3 rounded-xl text-xs font-medium shrink-0 cursor-pointer gap-1.5 bg-[#141A29] hover:bg-[#1B2336] border-white/[0.1] text-white"
                 >
-                  <ActionIcon className={cn('size-3.5', id !== 'github' && textAccent)} />
-                  <span>{id === 'github' && githubOpen ? 'Hide' : actionLabel}</span>
+                  {busyAction === `export-${id}` ? (
+                    <Loader2 className={cn('size-3.5 animate-spin', textAccent)} />
+                  ) : (
+                    <ActionIcon className={cn('size-3.5', textAccent)} />
+                  )}
+                  <span>
+                    {busyAction === `export-${id}` ? 'Building...' : actionLabel}
+                  </span>
                 </Button>
               </div>
-
-              {id === 'github' && githubOpen && (
-                <>
-                  <Separator className="bg-white/[0.07]" />
-                  <div className="space-y-2.5">
-                    <div className="flex items-center gap-2">
-                      <Input value={repoName} onChange={(e) => setRepoName(e.target.value)} placeholder="my-forgeui-app" className="flex-1 h-8.5 rounded-xl bg-[#070A12] border-white/[0.09] text-xs font-mono text-white" />
-                      <CommonSelect value={repoVisibility} onChange={setRepoVisibility} options={VISIBILITY_OPTIONS} />
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <Badge variant="outline" className="h-6 px-2 text-[10px] font-mono border-white/[0.08] bg-white/[0.03] text-neutral-400 gap-1">
-                        <GitBranch className="size-3 text-cyan-400" /> main
-                      </Badge>
-                      <Button type="button" variant="gradient" size="xs" onClick={() => flashNotice(`GitHub push UI ready (${repoVisibility} "${repoName || 'forgeui-app'}")`)} className="h-8 px-3.5 rounded-xl text-xs cursor-pointer gap-1.5">
-                        <GitHubSvgIcon className="size-3.5" /> Push to GitHub
-                      </Button>
-                    </div>
-                  </div>
-                </>
-              )}
             </CommonCard>
           ))}
         </div>
+      ) : (
+        <GitHubSyncPanel
+          projectId={projectId}
+          projectTitle={settings?.title || projectTitle}
+          activeTurnId={activeTurnId}
+          open={open}
+          canEdit={(settings?.access_role ?? 'owner') !== 'viewer'}
+          onNotice={flashNotice}
+        />
       )}
 
       {notice && (

@@ -1,4 +1,4 @@
-import { apiClient } from './apiClient';
+import { apiClient, getAuthToken } from './apiClient';
 import { API_BASE } from './apiConfig';
 import { Project, ProjectHistory, ProjectFileDetail, ProjectCollection, RestoreVersionResponse, PrepareEditResponse } from './types';
 
@@ -438,4 +438,218 @@ export async function getPublicSharedProject(shareToken: string): Promise<Public
     throw new Error(detail);
   }
   return (await res.json()) as PublicSharedProject;
+}
+
+export async function downloadProjectExport(
+  projectId: string,
+  format: 'zip' | 'html',
+  options?: { turnId?: string | null; fallbackTitle?: string }
+): Promise<string> {
+  const token = await getAuthToken();
+  const headers = new Headers();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const query = options?.turnId
+    ? `?turn_id=${encodeURIComponent(options.turnId)}`
+    : '';
+  const response = await fetch(
+    `${API_BASE}/projects/${encodeURIComponent(projectId)}/export/${format}${query}`,
+    {
+      method: 'GET',
+      headers,
+    }
+  );
+
+  if (!response.ok) {
+    if (response.status === 401 && typeof window !== 'undefined') {
+      localStorage.removeItem('auth_token');
+      window.location.href = '/login';
+      throw new Error('Session expired. Please log in again.');
+    }
+    const errData = await response.json().catch(() => ({}));
+    throw new Error(
+      errData.detail || `Export failed (${response.status} ${response.statusText})`
+    );
+  }
+
+  const disposition = response.headers.get('Content-Disposition') || '';
+  const filenameMatch =
+    /filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/i.exec(disposition);
+  const rawFallback =
+    (options?.fallbackTitle || 'forgeui-app')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'forgeui-app';
+  const filename = decodeURIComponent(
+    (filenameMatch?.[1] || filenameMatch?.[2] || `${rawFallback}.${format}`).trim()
+  );
+
+  const blob = await response.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = blobUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+  }
+
+  return filename;
+}
+
+export interface GitHubConnection {
+  id: string;
+  github_user_id: string;
+  github_login: string;
+  github_name?: string | null;
+  avatar_url?: string | null;
+}
+
+export interface GitHubRepoSummary {
+  id: number;
+  name: string;
+  full_name: string;
+  owner: string;
+  description: string;
+  private: boolean;
+  default_branch: string;
+  html_url: string;
+}
+
+export interface GitHubRepoDiffItem {
+  path: string;
+  status: 'added' | 'modified' | 'deleted';
+}
+
+export interface GitHubProjectSync {
+  id: string;
+  connection_id: string;
+  repo_owner: string;
+  repo_name: string;
+  repo_full_name: string;
+  repo_url: string;
+  is_private: boolean;
+  branch: string;
+  last_synced_commit_sha?: string | null;
+  last_synced_at?: string | null;
+}
+
+export interface GitHubProjectStatus {
+  oauth_configured: boolean;
+  connections: GitHubConnection[];
+  sync: GitHubProjectSync | null;
+  diff: {
+    status: 'in_sync' | 'ahead' | 'empty';
+    changed_count: number;
+    changed_files: GitHubRepoDiffItem[];
+    remote_commit_sha?: string | null;
+  } | null;
+  error?: string | null;
+}
+
+export async function getProjectGitHubStatus(
+  projectId: string,
+  options?: { turnId?: string | null; connectionId?: string | null }
+): Promise<GitHubProjectStatus> {
+  const params = new URLSearchParams();
+  if (options?.turnId) params.set('turn_id', options.turnId);
+  if (options?.connectionId) params.set('connection_id', options.connectionId);
+  const qs = params.toString();
+  return await apiClient<GitHubProjectStatus>(
+    `/projects/${encodeURIComponent(projectId)}/github/status${qs ? `?${qs}` : ''}`
+  );
+}
+
+export async function startGitHubOAuthPopup(
+  projectId?: string
+): Promise<{ authorize_url: string }> {
+  const params = new URLSearchParams();
+  if (projectId) params.set('project_id', projectId);
+  if (typeof window !== 'undefined') params.set('origin', window.location.origin);
+  return await apiClient<{ authorize_url: string }>(
+    `/github/oauth/start?${params.toString()}`
+  );
+}
+
+export async function listGitHubRepos(
+  connectionId: string
+): Promise<GitHubRepoSummary[]> {
+  const res = await apiClient<{ repos: GitHubRepoSummary[] }>(
+    `/github/connections/${encodeURIComponent(connectionId)}/repos`
+  );
+  return res.repos || [];
+}
+
+export async function disconnectGitHubAccount(
+  connectionId: string
+): Promise<{ disconnected: boolean; id: string }> {
+  return await apiClient<{ disconnected: boolean; id: string }>(
+    `/github/connections/${encodeURIComponent(connectionId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function createAndPushGitHubRepo(
+  projectId: string,
+  payload: {
+    connection_id?: string | null;
+    name: string;
+    description?: string;
+    private: boolean;
+    commit_message?: string;
+    turn_id?: string | null;
+  }
+): Promise<{
+  sync: GitHubProjectSync;
+  commit_sha?: string | null;
+  commit_url?: string | null;
+}> {
+  return await apiClient(`/projects/${encodeURIComponent(projectId)}/github/repos`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function linkExistingGitHubRepo(
+  projectId: string,
+  payload: { connection_id: string; repo_full_name: string }
+): Promise<{ sync: GitHubProjectSync }> {
+  return await apiClient(`/projects/${encodeURIComponent(projectId)}/github/link`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function unlinkGitHubRepo(
+  projectId: string
+): Promise<{ unlinked: boolean }> {
+  return await apiClient(`/projects/${encodeURIComponent(projectId)}/github/link`, {
+    method: 'DELETE',
+  });
+}
+
+export async function pushProjectToGitHub(
+  projectId: string,
+  payload: {
+    connection_id?: string | null;
+    commit_message: string;
+    turn_id?: string | null;
+  }
+): Promise<{
+  pushed: boolean;
+  commit_sha?: string | null;
+  commit_url?: string | null;
+  files_uploaded: number;
+  last_synced_at: string;
+}> {
+  return await apiClient(`/projects/${encodeURIComponent(projectId)}/github/push`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }

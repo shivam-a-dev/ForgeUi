@@ -52,6 +52,7 @@ cors_kwargs: dict = {
     "allow_credentials": True,
     "allow_methods": ["*"],
     "allow_headers": ["*"],
+    "expose_headers": ["Content-Disposition"],
 }
 if settings.cors_origin_regex:
     cors_kwargs["allow_origin_regex"] = settings.cors_origin_regex

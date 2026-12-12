@@ -169,6 +169,35 @@ def _clean_vite_error(raw: str, tmpdir: str) -> str:
     return cleaned[:1600]
 
 
+def normalize_project_files(files: dict[str, str] | None) -> dict[str, str]:
+    """
+    Normalize generated file paths to `src/...`, apply `src/App.jsx` -> `src/App.tsx`
+    fallback, strip template-managed root files, and normalize `src/index.css`.
+    """
+    norm_files: dict[str, str] = {}
+    for raw_path, code in (files or {}).items():
+        if not isinstance(code, str):
+            continue
+        p = raw_path.strip().lstrip("./").lstrip("/")
+        if not p:
+            continue
+        if p in ("index.html", "package.json", "vite.config.ts", "tailwind.config.js", "postcss.config.js", "src/main.tsx"):
+            continue
+        if not p.startswith("src/") and p.endswith((".tsx", ".ts", ".jsx", ".js", ".css")):
+            p = f"src/{p}"
+        norm_files[p] = code
+
+    if "src/App.tsx" not in norm_files:
+        for alt in ("src/App.jsx", "src/App.js"):
+            if alt in norm_files:
+                norm_files["src/App.tsx"] = norm_files[alt]
+                break
+
+    if "src/App.tsx" in norm_files:
+        norm_files["src/index.css"] = _normalize_index_css(norm_files.get("src/index.css", ""))
+    return norm_files
+
+
 def build_vite_bundle(
     files: dict[str, str],
     dependencies: dict[str, str] | None = None,
@@ -200,25 +229,7 @@ def build_vite_bundle(
             "cached": False,
         }
 
-    # Normalize paths so every source file lives cleanly under src/
-    norm_files: dict[str, str] = {}
-    for raw_path, code in (files or {}).items():
-        if not isinstance(code, str):
-            continue
-        p = raw_path.strip().lstrip("./").lstrip("/")
-        if not p:
-            continue
-        if p in ("index.html", "package.json", "vite.config.ts", "tailwind.config.js", "postcss.config.js", "src/main.tsx"):
-            continue
-        if not p.startswith("src/") and p.endswith((".tsx", ".ts", ".jsx", ".js", ".css")):
-            p = f"src/{p}"
-        norm_files[p] = code
-
-    if "src/App.tsx" not in norm_files:
-        for alt in ("src/App.jsx", "src/App.js"):
-            if alt in norm_files:
-                norm_files["src/App.tsx"] = norm_files[alt]
-                break
+    norm_files = normalize_project_files(files)
 
     if "src/App.tsx" not in norm_files:
         return {
@@ -230,8 +241,6 @@ def build_vite_bundle(
             "build_ms": int((time.time() - t0) * 1000),
             "cached": False,
         }
-
-    norm_files["src/index.css"] = _normalize_index_css(norm_files.get("src/index.css", ""))
 
     bundle_id = _compute_bundle_id(norm_files, dependencies)
     VITE_BUNDLES_DIR.mkdir(parents=True, exist_ok=True)
