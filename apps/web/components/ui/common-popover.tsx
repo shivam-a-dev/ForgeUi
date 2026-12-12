@@ -100,7 +100,7 @@ export function CommonPopover({
         side={side}
         sideOffset={sideOffset}
         className={cn(
-          'max-w-[calc(100vw-24px)] p-0 rounded-2xl bg-[#0C101A] border border-white/[0.1] text-white shadow-[0_24px_70px_rgba(0,0,0,0.75)] gap-0 overflow-hidden',
+          'max-w-[calc(100vw-24px)] max-h-[calc(100vh-24px)] p-0 rounded-2xl bg-[#0C101A] border border-white/[0.1] text-white shadow-[0_24px_70px_rgba(0,0,0,0.75)] gap-0 overflow-hidden',
           WIDTH_MAP[width] || WIDTH_MAP.lg,
           contentClassName
         )}
@@ -142,11 +142,11 @@ export function CommonPopover({
         {(hasHeader || subHeader) && <Separator className="bg-white/[0.07]" />}
 
         {scrollable ? (
-          <ScrollArea className={maxHeightClassName}>
-            <div className={cn('p-4', bodyClassName)}>{children}</div>
+          <ScrollArea className={cn('min-h-0', maxHeightClassName)}>
+            <div className={cn('p-4 min-w-0', bodyClassName)}>{children}</div>
           </ScrollArea>
         ) : (
-          <div className={cn('p-4', bodyClassName)}>{children}</div>
+          <div className={cn('p-4 min-w-0', bodyClassName)}>{children}</div>
         )}
 
         {footer && (
