@@ -38,6 +38,7 @@ import {
 } from '@/hooks/useProjectCollaboration';
 import { MemberAvatar } from '@/components/preview/CollaboratorAvatars';
 import { GitHubLogoIcon, GitHubSyncPanel } from '@/components/preview/GitHubSyncPanel';
+import { McpExportCard } from '@/components/preview/McpExportCard';
 import { CommonPopover } from '@/components/ui/common-popover';
 import { CommonTabs, TabOption } from '@/components/ui/common-tabs';
 import { CommonCard } from '@/components/ui/common-card';
@@ -478,6 +479,11 @@ export function ShareExportPopup({
               </div>
             </CommonCard>
           ))}
+          <McpExportCard
+            projectId={projectId}
+            canRotate={(settings?.access_role ?? 'owner') !== 'viewer'}
+            onNotice={flashNotice}
+          />
         </div>
       ) : (
         <GitHubSyncPanel

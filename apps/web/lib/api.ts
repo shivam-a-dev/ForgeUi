@@ -653,3 +653,26 @@ export async function pushProjectToGitHub(
     body: JSON.stringify(payload),
   });
 }
+
+export interface ProjectMcpConfig {
+  project_id: string;
+  title: string;
+  server_name: string;
+  endpoint_url: string;
+  token_url: string;
+  token: string;
+  token_masked: string;
+  cursor_config: { mcpServers: Record<string, { url: string; headers?: Record<string, string> }> };
+  antigravity_config: { mcpServers: Record<string, { url: string }> };
+  tools: { name: string; description: string }[];
+}
+
+export async function getProjectMcpConfig(projectId: string): Promise<ProjectMcpConfig> {
+  return await apiClient<ProjectMcpConfig>(`/projects/${encodeURIComponent(projectId)}/mcp`);
+}
+
+export async function rotateProjectMcpToken(projectId: string): Promise<ProjectMcpConfig> {
+  return await apiClient<ProjectMcpConfig>(`/projects/${encodeURIComponent(projectId)}/mcp/rotate`, {
+    method: 'POST',
+  });
+}
